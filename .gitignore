@@ -1,0 +1,27 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Bundled / fetched third-party binaries (run scripts/fetch-*.sh)
+/assets/scrcpy-server-v5.0.1
+/assets/platform-tools/
+
+# Local tooling / generated knowledge graph
+/graphify-out/
+
+# Environment and local secrets
+.env
+.env.*
+!.env.example
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Note: Cargo.lock is intentionally committed for reproducible app builds.

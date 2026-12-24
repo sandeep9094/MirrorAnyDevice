@@ -1,0 +1,16 @@
+<svg width="520" height="520" viewBox="0 0 520 520" fill="none" xmlns="http://www.w3.org/2000/svg">
+<rect width="520" height="520" fill="#1E1E1E"/>
+<g id="MirrorAnyDevice App Icon">
+<path id="Vector" d="M404 4H116C54.1441 4 4 54.1441 4 116V404C4 465.856 54.1441 516 116 516H404C465.856 516 516 465.856 516 404V116C516 54.1441 465.856 4 404 4Z" fill="#F4F5F7" stroke-width="8" stroke="#DDE1E8"/>
+<path id="Vector_2" d="M324 136C345.217 136 365.566 144.429 380.569 159.431C395.571 174.434 404 194.783 404 216" stroke-width="24" stroke-linecap="round" stroke="#16181D"/>
+<path id="Vector_3" opacity="0.55" d="M324 92C356.887 92 388.427 105.064 411.681 128.319C434.936 151.573 448 183.113 448 216" stroke-width="24" stroke-linecap="round" stroke="#16181D"/>
+<g id="Group">
+<path id="Vector_4" d="M164 258L128 198" stroke-width="19.5" stroke-linecap="round" stroke="#3DDC84"/>
+<path id="Vector_5" d="M308 258L344 198" stroke-width="19.5" stroke-linecap="round" stroke="#3DDC84"/>
+<path id="Vector_6" d="M116 360C116 293.727 169.727 240 236 240C302.273 240 356 293.727 356 360H116Z" fill="#3DDC84"/>
+<path id="Vector_7" d="M188 321C196.284 321 203 314.284 203 306C203 297.716 196.284 291 188 291C179.716 291 173 297.716 173 306C173 314.284 179.716 321 188 321Z" fill="#16181D"/>
+<path id="Vector_8" d="M284 321C292.284 321 299 314.284 299 306C299 297.716 292.284 291 284 291C275.716 291 269 297.716 269 306C269 314.284 275.716 321 284 321Z" fill="#16181D"/>
+</g>
+<path id="Vector_9" d="M328 396H144C137.373 396 132 401.373 132 408C132 414.627 137.373 420 144 420H328C334.627 420 340 414.627 340 408C340 401.373 334.627 396 328 396Z" fill="#1064EB"/>
+</g>
+</svg>
