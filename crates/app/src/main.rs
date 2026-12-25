@@ -1,8 +1,10 @@
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use mirror_core::adb::{AdbClient, Device, DeviceStatus};
+use mirror_core::audio;
 use mirror_core::decoder::LatestFrame;
 use mirror_core::protocol::{
     BUTTON_PRIMARY, ControlMessage, KeyAction, POINTER_ID_GENERIC_FINGER, TouchAction, keycode,
@@ -43,6 +45,11 @@ enum StreamState {
         width: u32,
         height: u32,
     },
+    Reconnecting {
+        attempt: u32,
+        max_attempts: u32,
+        next_retry_at: Instant,
+    },
     Stopping,
 }
 
@@ -57,7 +64,7 @@ struct MirrorApp {
     video_texture: Option<egui::TextureHandle>,
     error_message: Option<String>,
     last_log: Option<String>,
-    decoder_backend: Option<&'static str>,
+    audio_enabled: bool,
     pointer_down: bool,
 }
 
@@ -74,7 +81,7 @@ impl MirrorApp {
             video_texture: None,
             error_message: None,
             last_log: None,
-            decoder_backend: None,
+            audio_enabled: false,
             pointer_down: false,
         };
         app.refresh_devices();
@@ -88,23 +95,33 @@ impl MirrorApp {
                 self.adb = None;
                 self.device_status = DeviceStatus::None;
                 self.selected_serial = None;
-                self.error_message = Some(err.to_string());
+                self.error_message = Some(friendly_error_message(&err.to_string()).to_owned());
                 return;
             }
         };
 
+        self.adb = Some(adb);
+        self.refresh_attached_status(true);
+    }
+
+    fn refresh_attached_status(&mut self, clear_error: bool) {
+        let Some(adb) = self.adb.as_ref() else {
+            return;
+        };
         match adb.device_status() {
             Ok(status) => {
-                self.error_message = None;
+                if clear_error {
+                    self.error_message = None;
+                }
                 self.sync_selected_device(&status);
                 self.device_status = status;
-                self.adb = Some(adb);
             }
             Err(err) => {
-                self.adb = Some(adb);
                 self.device_status = DeviceStatus::None;
                 self.selected_serial = None;
-                self.error_message = Some(format!("Failed to list devices: {err}"));
+                if clear_error || self.error_message.is_none() {
+                    self.error_message = Some(friendly_error_message(&err.to_string()).to_owned());
+                }
             }
         }
     }
@@ -179,7 +196,6 @@ impl MirrorApp {
 
         self.error_message = None;
         self.last_log = None;
-        self.decoder_backend = None;
         self.pointer_down = false;
         self.latest_frame.clear();
         self.video_texture = None;
@@ -190,11 +206,13 @@ impl MirrorApp {
         let event_ctx = ctx.clone();
         let latest_frame = Arc::clone(&self.latest_frame);
         let server_path = default_server_path();
+        let audio_enabled = self.audio_enabled && audio::AUDIO_COMPILED_IN;
 
         match MirrorSession::start(
             adb,
             device.serial,
             server_path,
+            audio_enabled,
             latest_frame,
             move || {
                 frame_ctx.request_repaint();
@@ -210,7 +228,7 @@ impl MirrorApp {
             }
             Err(err) => {
                 self.stream_state = StreamState::Idle;
-                self.error_message = Some(format!("Failed to start mirroring session: {err}"));
+                self.error_message = Some(friendly_error_message(&err.to_string()).to_owned());
             }
         }
     }
@@ -227,6 +245,7 @@ impl MirrorApp {
 
     fn poll_events(&mut self) {
         let mut ended = false;
+        let mut pending_refresh: Option<bool> = None;
         if let Some(rx) = &self.event_rx {
             while let Ok(event) = rx.try_recv() {
                 match event {
@@ -238,11 +257,13 @@ impl MirrorApp {
                         width,
                         height,
                     } => {
+                        self.error_message = None;
                         self.stream_state = StreamState::Connected {
                             device_name,
                             width,
                             height,
                         };
+                        pending_refresh = Some(true);
                     }
                     SessionEvent::Resized { width, height } => {
                         if let StreamState::Connected {
@@ -255,22 +276,43 @@ impl MirrorApp {
                             *cur_h = height;
                         }
                     }
-                    SessionEvent::DecoderBackend(backend) => {
-                        self.decoder_backend = Some(backend);
+                    SessionEvent::DecoderBackend(_) | SessionEvent::AudioUnavailable(_) => {}
+                    SessionEvent::Reconnecting {
+                        attempt,
+                        max_attempts,
+                        delay_secs,
+                        ..
+                    } => {
+                        self.stream_state = StreamState::Reconnecting {
+                            attempt,
+                            max_attempts,
+                            next_retry_at: Instant::now() + Duration::from_secs(delay_secs),
+                        };
+                        self.video_texture = None;
+                        self.latest_frame.clear();
+                        self.pointer_down = false;
+                        pending_refresh = Some(false);
                     }
                     SessionEvent::Log(line) => {
                         self.last_log = Some(line);
                     }
                     SessionEvent::Ended { error } => {
+                        let had_error = error.is_some();
                         if let Some(err) = error {
-                            self.error_message = Some(err);
+                            self.error_message = Some(friendly_error_message(&err).to_owned());
                         }
                         self.stream_state = StreamState::Idle;
-                        self.decoder_backend = None;
+                        if had_error {
+                            pending_refresh = Some(false);
+                        }
                         ended = true;
                     }
                 }
             }
+        }
+
+        if let Some(clear_error) = pending_refresh {
+            self.refresh_attached_status(clear_error);
         }
 
         if ended {
@@ -281,13 +323,15 @@ impl MirrorApp {
             self.latest_frame.clear();
             self.video_texture = None;
             self.last_log = None;
-            self.decoder_backend = None;
             self.pointer_down = false;
         }
     }
 
     fn upload_latest_frame(&mut self, ctx: &egui::Context) {
-        if matches!(self.stream_state, StreamState::Idle | StreamState::Stopping) {
+        if matches!(
+            self.stream_state,
+            StreamState::Idle | StreamState::Stopping | StreamState::Reconnecting { .. }
+        ) {
             return;
         }
         let Some(frame) = self.latest_frame.take() else {
@@ -326,26 +370,39 @@ impl MirrorApp {
         }
     }
 
-    fn placeholder_message(&self) -> &'static str {
+    fn placeholder_message(&self) -> String {
         match &self.stream_state {
-            StreamState::Starting => "Starting scrcpy-server and waiting for video...",
-            StreamState::Stopping => "Stopping mirror session...",
-            StreamState::Connected { .. } => "Waiting for first video frame...",
+            StreamState::Starting => "Starting scrcpy-server and waiting for video...".to_owned(),
+            StreamState::Stopping => "Stopping mirror session...".to_owned(),
+            StreamState::Reconnecting {
+                attempt,
+                max_attempts,
+                next_retry_at,
+            } => {
+                let secs = remaining_seconds(*next_retry_at, Instant::now());
+                format!(
+                    "Connection interrupted — Reconnecting (Attempt {attempt}/{max_attempts})\nNext attempt in {secs}s"
+                )
+            }
+            StreamState::Connected { .. } => "Waiting for first video frame...".to_owned(),
             StreamState::Idle => match &self.device_status {
                 DeviceStatus::None => {
                     "Connect an Android device with USB debugging enabled, then click Refresh."
+                        .to_owned()
                 }
                 DeviceStatus::Unauthorized(_) => {
                     "Accept the USB debugging authorization prompt on your phone, then click Refresh."
+                        .to_owned()
                 }
                 DeviceStatus::Offline(_) => {
-                    "Device is offline. Reconnect the USB cable and click Refresh."
+                    "Device is offline. Reconnect the USB cable and click Refresh.".to_owned()
                 }
                 DeviceStatus::Other(_) => {
                     "Device is not in normal USB debugging mode. Boot Android and click Refresh."
+                        .to_owned()
                 }
                 DeviceStatus::Ready(_) | DeviceStatus::Multiple(_) => {
-                    "Select a ready device and click Start to mirror."
+                    "Select a ready device and click Start to mirror.".to_owned()
                 }
             },
         }
@@ -355,7 +412,7 @@ impl MirrorApp {
         let is_idle = self.stream_state == StreamState::Idle;
         let can_start = is_idle && self.selected_device().is_some_and(Device::is_ready);
 
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             if ui
                 .add_enabled(is_idle, egui::Button::new("Refresh"))
                 .clicked()
@@ -407,6 +464,19 @@ impl MirrorApp {
                         });
                 });
             }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(is_idle && audio::AUDIO_COMPILED_IN, |ui| {
+                    let tip = if is_idle {
+                        "Forward device audio to desktop (mutes phone speaker while mirroring)"
+                    } else {
+                        "Disconnect to change audio forwarding"
+                    };
+                    ui.checkbox(&mut self.audio_enabled, "Audio")
+                        .on_disabled_hover_text(tip)
+                        .on_hover_text(tip);
+                });
+            });
         });
 
         if let StreamState::Connected {
@@ -415,12 +485,17 @@ impl MirrorApp {
             height,
         } = &self.stream_state
         {
-            match self.decoder_backend {
-                Some(backend) => ui.small(format!(
-                    "{device_name} · {width}×{height} · H.264 ({backend})"
-                )),
-                None => ui.small(format!("{device_name} · {width}×{height} · H.264")),
-            };
+            ui.small(format!("{device_name} · {width}×{height} · H.264"));
+        } else if let StreamState::Reconnecting {
+            attempt,
+            max_attempts,
+            next_retry_at,
+        } = &self.stream_state
+        {
+            let secs = remaining_seconds(*next_retry_at, Instant::now());
+            ui.small(format!(
+                "Reconnecting (Attempt {attempt}/{max_attempts}) · Next attempt in {secs}s"
+            ));
         } else if let Some(log) = &self.last_log
             && self.stream_state == StreamState::Starting
         {
@@ -644,38 +719,45 @@ impl eframe::App for MirrorApp {
                 self.draw_device_controls(ui);
             });
 
-        self.handle_keyboard(&ctx);
-
-        egui::CentralPanel::default().show(ui, |ui| {
+        if self.error_message.is_some() {
             let mut dismiss_error = false;
-            if let Some(error) = &self.error_message {
-                egui::Frame::group(ui.style())
-                    .fill(egui::Color32::from_rgb(72, 24, 24))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.colored_label(egui::Color32::from_rgb(255, 190, 190), "Error");
-                            if ui.button("Dismiss").clicked() {
-                                dismiss_error = true;
-                            }
-                        });
-                        egui::ScrollArea::vertical()
-                            .max_height(160.0)
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(error)
-                                            .color(egui::Color32::from_rgb(255, 220, 220)),
-                                    )
-                                    .wrap(),
-                                );
+            egui::Panel::bottom("error_snackbar").show(ui, |ui| {
+                if let Some(error) = &self.error_message {
+                    egui::Frame::group(ui.style())
+                        .fill(egui::Color32::from_rgb(72, 24, 24))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(egui::Color32::from_rgb(255, 190, 190), "Error");
+                                if ui.button("Dismiss").clicked() {
+                                    dismiss_error = true;
+                                }
                             });
-                    });
-                ui.add_space(6.0);
-            }
+                            egui::ScrollArea::vertical()
+                                .max_height(140.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(error)
+                                                .color(egui::Color32::from_rgb(255, 220, 220)),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        });
+                }
+            });
             if dismiss_error {
                 self.error_message = None;
             }
+        }
 
+        if matches!(self.stream_state, StreamState::Reconnecting { .. }) {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+
+        self.handle_keyboard(&ctx);
+
+        egui::CentralPanel::default().show(ui, |ui| {
             if let Some(tex) = &self.video_texture {
                 let (avail_rect, response) =
                     ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
@@ -854,6 +936,40 @@ fn map_modifiers(modifiers: egui::Modifiers) -> u32 {
     meta
 }
 
+fn friendly_error_message(raw: &str) -> &'static str {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("unauthorized") {
+        "USB debugging permission required. Check your phone screen and tap Allow on the RSA debugging prompt."
+    } else if lower.contains("offline") {
+        "Device went offline. Reconnect the USB cable or toggle USB debugging off and back on."
+    } else if lower.contains("not found") && lower.contains("device")
+        || lower.contains("disconnected")
+        || lower.contains("stopped streaming")
+        || lower.contains("broken pipe")
+        || lower.contains("connection reset")
+    {
+        "Lost connection to your Android device. Make sure the USB cable is plugged in securely and USB debugging is enabled, then click Refresh."
+    } else if lower.contains("timed out") || lower.contains("exited before connecting") {
+        "Device did not respond in time. Unlock your phone, keep the screen on, and try starting again."
+    } else if lower.contains("could not locate adb")
+        || lower.contains("adb_path")
+        || lower.contains("failed to run")
+    {
+        "ADB tool could not be started. Check your bundled platform-tools or ADB_PATH setting."
+    } else if lower.contains("scrcpy-server file not found") || lower.contains("sha-256 mismatch") {
+        "Required mirroring component is missing or corrupted. Run the setup scripts to restore assets."
+    } else if lower.contains("video decoder") || lower.contains("ffmpeg") {
+        "Video decoder encountered an error. Click Start to try again."
+    } else {
+        "Mirroring stopped unexpectedly. Reconnect your device and click Start to try again."
+    }
+}
+
+fn remaining_seconds(deadline: Instant, now: Instant) -> u64 {
+    let millis = deadline.saturating_duration_since(now).as_millis();
+    u64::try_from(millis.div_ceil(1000)).unwrap_or(u64::MAX)
+}
+
 fn fit_aspect(available: egui::Vec2, image_size: [usize; 2]) -> egui::Vec2 {
     if image_size[0] == 0 || image_size[1] == 0 || available.x <= 0.0 || available.y <= 0.0 {
         return egui::Vec2::ZERO;
@@ -925,7 +1041,7 @@ mod tests {
                 video_texture: None,
                 error_message: None,
                 last_log: Some("server started".to_owned()),
-                decoder_backend: Some("videotoolbox"),
+                audio_enabled: false,
                 pointer_down: true,
             };
 
@@ -935,10 +1051,159 @@ mod tests {
             assert_eq!(app.stream_state, StreamState::Idle);
             assert!(app.event_rx.is_none());
             assert!(app.last_log.is_none());
-            assert!(app.decoder_backend.is_none());
             assert!(app.video_texture.is_none());
             assert!(!app.pointer_down);
             assert_eq!(app.latest_frame.take(), None);
+        }
+
+        #[test]
+        fn reconnecting_and_recovered_events_update_state_cleanly() {
+            let (tx, rx) = mpsc::channel();
+            let mut app = MirrorApp {
+                adb: None,
+                device_status: DeviceStatus::None,
+                selected_serial: None,
+                stream_state: StreamState::Connected {
+                    device_name: "Pixel".to_owned(),
+                    width: 1080,
+                    height: 2400,
+                },
+                session: None,
+                event_rx: Some(rx),
+                latest_frame: Arc::new(LatestFrame::new()),
+                video_texture: None,
+                error_message: Some("stale error".to_owned()),
+                last_log: None,
+                audio_enabled: false,
+                pointer_down: true,
+            };
+
+            tx.send(SessionEvent::Reconnecting {
+                attempt: 1,
+                max_attempts: 5,
+                delay_secs: 1,
+                reason: "USB dropped".to_owned(),
+            })
+            .unwrap();
+            app.poll_events();
+
+            assert!(matches!(
+                app.stream_state,
+                StreamState::Reconnecting {
+                    attempt: 1,
+                    max_attempts: 5,
+                    ..
+                }
+            ));
+            assert!(
+                app.placeholder_message()
+                    .contains("Reconnecting (Attempt 1/5)")
+            );
+            assert!(!app.placeholder_message().contains("USB dropped"));
+            assert!(!app.pointer_down);
+
+            tx.send(SessionEvent::Connected {
+                device_name: "Pixel".to_owned(),
+                width: 1080,
+                height: 2400,
+            })
+            .unwrap();
+            app.poll_events();
+
+            assert!(matches!(app.stream_state, StreamState::Connected { .. }));
+            assert!(app.error_message.is_none());
+        }
+        #[test]
+        fn remaining_seconds_rounds_up_partial_seconds() {
+            let now = Instant::now();
+            assert_eq!(remaining_seconds(now, now), 0);
+            assert_eq!(remaining_seconds(now + Duration::from_millis(1), now), 1);
+            assert_eq!(remaining_seconds(now + Duration::from_millis(1500), now), 2);
+        }
+
+        #[test]
+        fn ended_with_error_clears_stale_ready_device_without_clearing_error() {
+            let (tx, rx) = mpsc::channel();
+            // Point AdbClient at a non-existent binary so device_status() fails cleanly
+            // without touching the real system adb daemon.
+            let stale_device = Device {
+                serial: "ABC123".to_owned(),
+                state: mirror_core::adb::DeviceState::Ready,
+                model: Some("Pixel_8".to_owned()),
+                product: None,
+                transport_id: None,
+            };
+            let mut app = MirrorApp {
+                adb: Some(AdbClient::new(std::path::PathBuf::from(
+                    "/nonexistent_adb_for_test",
+                ))),
+                device_status: DeviceStatus::Ready(stale_device),
+                selected_serial: Some("ABC123".to_owned()),
+                stream_state: StreamState::Connected {
+                    device_name: "Pixel".to_owned(),
+                    width: 1080,
+                    height: 2400,
+                },
+                session: None,
+                event_rx: Some(rx),
+                latest_frame: Arc::new(LatestFrame::new()),
+                video_texture: None,
+                error_message: None,
+                last_log: None,
+                audio_enabled: false,
+                pointer_down: false,
+            };
+
+            tx.send(SessionEvent::Ended {
+                error: Some("adb: error: device 'ABC123' not found".to_owned()),
+            })
+            .unwrap();
+            app.poll_events();
+
+            assert_eq!(app.device_status, DeviceStatus::None);
+            assert_eq!(app.selected_serial, None);
+            assert_eq!(app.status_summary(), "No device connected");
+            assert!(
+                app.error_message
+                    .as_deref()
+                    .is_some_and(|m| m.starts_with("Lost connection to your Android device."))
+            );
+        }
+    }
+
+    mod error_messages {
+        use super::*;
+
+        #[test]
+        fn maps_device_not_found_to_lost_connection() {
+            let msg = friendly_error_message(
+                "ADB error: adb command '-s 08301JEC206464 push ...' failed (exit Some(1)): adb: error: failed to get feature set: device '08301JEC206464' not found",
+            );
+            assert!(msg.starts_with("Lost connection to your Android device."));
+        }
+
+        #[test]
+        fn maps_unauthorized_to_permission_prompt_hint() {
+            let msg = friendly_error_message("adb: error: device unauthorized.");
+            assert!(msg.starts_with("USB debugging permission required."));
+        }
+
+        #[test]
+        fn maps_offline_to_reconnect_hint() {
+            let msg = friendly_error_message("error: device offline");
+            assert!(msg.starts_with("Device went offline."));
+        }
+
+        #[test]
+        fn maps_timeout_to_device_not_responding() {
+            let msg = friendly_error_message("Timed out waiting for scrcpy-server to connect");
+            assert!(msg.starts_with("Device did not respond in time."));
+        }
+
+        #[test]
+        fn maps_unknown_error_to_generic_fallback() {
+            let msg = friendly_error_message("unexpected socket error 42");
+            assert!(msg.starts_with("Mirroring stopped unexpectedly."));
         }
     }
 

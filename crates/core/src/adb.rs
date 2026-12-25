@@ -48,6 +48,19 @@ pub enum AdbError {
     },
 }
 
+impl AdbError {
+    /// Return `true` when retrying this ADB error on the same device may succeed.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::NotFound | Self::InvalidAdbPath { .. } | Self::SpawnFailed { .. } => false,
+            Self::CommandFailed { stderr, .. } => {
+                !stderr.to_ascii_lowercase().contains("unauthorized")
+            }
+        }
+    }
+}
+
 /// Connection state reported by `adb devices -l`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceState {
@@ -706,6 +719,35 @@ mod tests {
                 matches!(err, AdbError::NotFound),
                 "expected NotFound, got {err:?}"
             );
+        }
+    }
+
+    mod is_retryable {
+        use super::*;
+
+        #[test]
+        fn returns_false_for_missing_adb_binary() {
+            assert!(!AdbError::NotFound.is_retryable());
+        }
+
+        #[test]
+        fn returns_false_when_device_is_unauthorized() {
+            let err = AdbError::CommandFailed {
+                args: "-s ABC shell".to_owned(),
+                status: Some(1),
+                stderr: "error: device unauthorized.".to_owned(),
+            };
+            assert!(!err.is_retryable());
+        }
+
+        #[test]
+        fn returns_true_for_transient_device_offline_error() {
+            let err = AdbError::CommandFailed {
+                args: "-s ABC shell".to_owned(),
+                status: Some(1),
+                stderr: "error: device 'ABC' not found".to_owned(),
+            };
+            assert!(err.is_retryable());
         }
     }
 }
