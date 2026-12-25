@@ -467,9 +467,7 @@ impl MirrorApp {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(is_idle && audio::AUDIO_COMPILED_IN, |ui| {
-                    let tip = if !audio::AUDIO_COMPILED_IN {
-                        "Audio support was disabled when building the app."
-                    } else if is_idle {
+                    let tip = if is_idle {
                         "Forward device audio to desktop (mutes phone speaker while mirroring)"
                     } else {
                         "Disconnect to change audio forwarding"
