@@ -9,6 +9,58 @@ use std::io::{self, Read};
 
 use thiserror::Error;
 
+/// Control message opcode for `INJECT_KEYCODE`.
+pub const CONTROL_MSG_INJECT_KEYCODE: u8 = 0;
+/// Control message opcode for `INJECT_TEXT`.
+pub const CONTROL_MSG_INJECT_TEXT: u8 = 1;
+/// Control message opcode for `INJECT_TOUCH_EVENT`.
+pub const CONTROL_MSG_INJECT_TOUCH_EVENT: u8 = 2;
+/// Control message opcode for `INJECT_SCROLL_EVENT`.
+pub const CONTROL_MSG_INJECT_SCROLL_EVENT: u8 = 3;
+/// Control message opcode for `ROTATE_DEVICE`.
+pub const CONTROL_MSG_ROTATE_DEVICE: u8 = 11;
+
+/// Generic finger pointer ID (`-2` in `scrcpy`) used for single-pointer mouse/touch control.
+pub const POINTER_ID_GENERIC_FINGER: u64 = u64::MAX - 1;
+/// Android `MotionEvent.BUTTON_PRIMARY` bitmask.
+pub const BUTTON_PRIMARY: u32 = 1;
+
+/// Common Android `KeyEvent.KEYCODE_*` constants used by control injection.
+pub mod keycode {
+    /// `KEYCODE_HOME` (3)
+    pub const HOME: u32 = 3;
+    /// `KEYCODE_BACK` (4)
+    pub const BACK: u32 = 4;
+    /// `KEYCODE_DPAD_UP` (19)
+    pub const DPAD_UP: u32 = 19;
+    /// `KEYCODE_DPAD_DOWN` (20)
+    pub const DPAD_DOWN: u32 = 20;
+    /// `KEYCODE_DPAD_LEFT` (21)
+    pub const DPAD_LEFT: u32 = 21;
+    /// `KEYCODE_DPAD_RIGHT` (22)
+    pub const DPAD_RIGHT: u32 = 22;
+    /// `KEYCODE_VOLUME_UP` (24)
+    pub const VOLUME_UP: u32 = 24;
+    /// `KEYCODE_VOLUME_DOWN` (25)
+    pub const VOLUME_DOWN: u32 = 25;
+    /// `KEYCODE_POWER` (26)
+    pub const POWER: u32 = 26;
+    /// `KEYCODE_TAB` (61)
+    pub const TAB: u32 = 61;
+    /// `KEYCODE_ENTER` (66)
+    pub const ENTER: u32 = 66;
+    /// `KEYCODE_DEL` / Backspace (67)
+    pub const DEL: u32 = 67;
+    /// `KEYCODE_FORWARD_DEL` / Delete (112)
+    pub const FORWARD_DEL: u32 = 112;
+    /// `KEYCODE_MOVE_HOME` (122)
+    pub const MOVE_HOME: u32 = 122;
+    /// `KEYCODE_MOVE_END` (123)
+    pub const MOVE_END: u32 = 123;
+    /// `KEYCODE_APP_SWITCH` / Recents (187)
+    pub const APP_SWITCH: u32 = 187;
+}
+
 /// Fixed length in bytes of the UTF-8 null-padded device name sent at connect time.
 pub const DEVICE_NAME_FIELD_LEN: usize = 64;
 /// Fixed length in bytes of every session or media packet header.
@@ -328,6 +380,172 @@ impl ConfigMerger {
     /// Drop any buffered config packet (e.g. when a new video session begins).
     pub fn clear(&mut self) {
         self.pending_config = None;
+    }
+}
+
+/// Android `KeyEvent` action byte in `TYPE_INJECT_KEYCODE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum KeyAction {
+    /// `KeyEvent.ACTION_DOWN` (`0`).
+    Down = 0,
+    /// `KeyEvent.ACTION_UP` (`1`).
+    Up = 1,
+}
+
+/// Android `MotionEvent` action byte in `TYPE_INJECT_TOUCH_EVENT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TouchAction {
+    /// `MotionEvent.ACTION_DOWN` (`0`).
+    Down = 0,
+    /// `MotionEvent.ACTION_UP` (`1`).
+    Up = 1,
+    /// `MotionEvent.ACTION_MOVE` (`2`).
+    Move = 2,
+}
+
+/// Client-to-device control messages for `scrcpy-server` `v5.0.1`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ControlMessage {
+    /// Inject an Android key down or up event (`TYPE_INJECT_KEYCODE = 0`).
+    InjectKeycode {
+        /// Key down or up.
+        action: KeyAction,
+        /// Android `KeyEvent.KEYCODE_*` constant.
+        keycode: u32,
+        /// Key repeat count (`0` for normal press).
+        repeat: u32,
+        /// Android `KeyEvent` modifier bitmask (`0` if none).
+        meta_state: u32,
+    },
+    /// Inject UTF-8 text (`TYPE_INJECT_TEXT = 1`).
+    InjectText(String),
+    /// Inject a touch down, move, or up event (`TYPE_INJECT_TOUCH_EVENT = 2`).
+    InjectTouch {
+        /// Touch action (`Down`, `Move`, or `Up`).
+        action: TouchAction,
+        /// Stable pointer identifier (e.g. [`POINTER_ID_GENERIC_FINGER`]).
+        pointer_id: u64,
+        /// X coordinate in device video pixels.
+        x: i32,
+        /// Y coordinate in device video pixels.
+        y: i32,
+        /// Video width in pixels.
+        screen_width: u16,
+        /// Video height in pixels.
+        screen_height: u16,
+        /// Fixed-point pressure (`0xFFFF` for pressed, `0` for up).
+        pressure: u16,
+        /// Action button bitmask (`BUTTON_PRIMARY` on down/up, `0` on move).
+        action_button: u32,
+        /// Currently pressed buttons bitmask (`BUTTON_PRIMARY` while down, `0` on up).
+        buttons: u32,
+    },
+    /// Inject a scroll wheel / trackpad event (`TYPE_INJECT_SCROLL_EVENT = 3`).
+    InjectScroll {
+        /// Cursor X coordinate in device video pixels.
+        x: i32,
+        /// Cursor Y coordinate in device video pixels.
+        y: i32,
+        /// Video width in pixels.
+        screen_width: u16,
+        /// Video height in pixels.
+        screen_height: u16,
+        /// Horizontal scroll delta normalized to `[-1.0, 1.0]`.
+        hscroll: f32,
+        /// Vertical scroll delta normalized to `[-1.0, 1.0]`.
+        vscroll: f32,
+        /// Currently pressed buttons bitmask.
+        buttons: u32,
+    },
+    /// Request the Android device to rotate orientation (`TYPE_ROTATE_DEVICE = 11`).
+    RotateDevice,
+}
+
+impl ControlMessage {
+    /// Serialize this control message in big-endian `scrcpy v5.0.1` wire format.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.clear();
+        match self {
+            Self::InjectKeycode {
+                action,
+                keycode,
+                repeat,
+                meta_state,
+            } => {
+                out.push(CONTROL_MSG_INJECT_KEYCODE);
+                out.push(*action as u8);
+                out.extend_from_slice(&keycode.to_be_bytes());
+                out.extend_from_slice(&repeat.to_be_bytes());
+                out.extend_from_slice(&meta_state.to_be_bytes());
+            }
+            Self::InjectText(text) => {
+                let bytes = text.as_bytes();
+                let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                out.push(CONTROL_MSG_INJECT_TEXT);
+                out.extend_from_slice(&len.to_be_bytes());
+                out.extend_from_slice(&bytes[..len as usize]);
+            }
+            Self::InjectTouch {
+                action,
+                pointer_id,
+                x,
+                y,
+                screen_width,
+                screen_height,
+                pressure,
+                action_button,
+                buttons,
+            } => {
+                out.push(CONTROL_MSG_INJECT_TOUCH_EVENT);
+                out.push(*action as u8);
+                out.extend_from_slice(&pointer_id.to_be_bytes());
+                out.extend_from_slice(&x.to_be_bytes());
+                out.extend_from_slice(&y.to_be_bytes());
+                out.extend_from_slice(&screen_width.to_be_bytes());
+                out.extend_from_slice(&screen_height.to_be_bytes());
+                out.extend_from_slice(&pressure.to_be_bytes());
+                out.extend_from_slice(&action_button.to_be_bytes());
+                out.extend_from_slice(&buttons.to_be_bytes());
+            }
+            Self::InjectScroll {
+                x,
+                y,
+                screen_width,
+                screen_height,
+                hscroll,
+                vscroll,
+                buttons,
+            } => {
+                out.push(CONTROL_MSG_INJECT_SCROLL_EVENT);
+                out.extend_from_slice(&x.to_be_bytes());
+                out.extend_from_slice(&y.to_be_bytes());
+                out.extend_from_slice(&screen_width.to_be_bytes());
+                out.extend_from_slice(&screen_height.to_be_bytes());
+                out.extend_from_slice(&float_to_i16_fixed(*hscroll).to_be_bytes());
+                out.extend_from_slice(&float_to_i16_fixed(*vscroll).to_be_bytes());
+                out.extend_from_slice(&buttons.to_be_bytes());
+            }
+            Self::RotateDevice => {
+                out.push(CONTROL_MSG_ROTATE_DEVICE);
+            }
+        }
+    }
+}
+
+fn float_to_i16_fixed(value: f32) -> i16 {
+    let clamped = if value.is_finite() {
+        value.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped to [-1.0, 1.0] * 32767.0 so result always fits in i16"
+    )]
+    {
+        (clamped * 32_767.0).round() as i16
     }
 }
 
@@ -657,6 +875,89 @@ mod tests {
                 (first_frame.data, second_frame.data),
                 (vec![3, 4, 5, 6], vec![7])
             );
+        }
+    }
+
+    mod control_message {
+        use super::*;
+
+        #[test]
+        fn encodes_inject_keycode_as_14_bytes() {
+            let mut buf = Vec::new();
+            ControlMessage::InjectKeycode {
+                action: KeyAction::Down,
+                keycode: keycode::BACK,
+                repeat: 0,
+                meta_state: 0,
+            }
+            .encode(&mut buf);
+            assert_eq!(buf.len(), 14);
+            assert_eq!(buf[0], CONTROL_MSG_INJECT_KEYCODE);
+            assert_eq!(buf[1], 0);
+            assert_eq!(&buf[2..6], &keycode::BACK.to_be_bytes());
+            assert_eq!(&buf[6..14], &[0; 8]);
+        }
+
+        #[test]
+        fn encodes_inject_text_with_4_byte_length() {
+            let mut buf = Vec::new();
+            ControlMessage::InjectText("hi".to_owned()).encode(&mut buf);
+            assert_eq!(buf, vec![CONTROL_MSG_INJECT_TEXT, 0, 0, 0, 2, b'h', b'i']);
+        }
+
+        #[test]
+        fn encodes_inject_touch_as_32_bytes() {
+            let mut buf = Vec::new();
+            ControlMessage::InjectTouch {
+                action: TouchAction::Down,
+                pointer_id: POINTER_ID_GENERIC_FINGER,
+                x: 120,
+                y: 340,
+                screen_width: 720,
+                screen_height: 1280,
+                pressure: 0xFFFF,
+                action_button: BUTTON_PRIMARY,
+                buttons: BUTTON_PRIMARY,
+            }
+            .encode(&mut buf);
+            assert_eq!(buf.len(), 32);
+            assert_eq!(buf[0], CONTROL_MSG_INJECT_TOUCH_EVENT);
+            assert_eq!(buf[1], 0);
+            assert_eq!(&buf[2..10], &POINTER_ID_GENERIC_FINGER.to_be_bytes());
+            assert_eq!(&buf[10..14], &120i32.to_be_bytes());
+            assert_eq!(&buf[14..18], &340i32.to_be_bytes());
+            assert_eq!(&buf[18..20], &720u16.to_be_bytes());
+            assert_eq!(&buf[20..22], &1280u16.to_be_bytes());
+            assert_eq!(&buf[22..24], &0xFFFFu16.to_be_bytes());
+            assert_eq!(&buf[24..28], &BUTTON_PRIMARY.to_be_bytes());
+            assert_eq!(&buf[28..32], &BUTTON_PRIMARY.to_be_bytes());
+        }
+
+        #[test]
+        fn encodes_inject_scroll_as_21_bytes_and_clamps_deltas() {
+            let mut buf = Vec::new();
+            ControlMessage::InjectScroll {
+                x: 50,
+                y: 60,
+                screen_width: 720,
+                screen_height: 1280,
+                hscroll: 3.0,
+                vscroll: -2.0,
+                buttons: 0,
+            }
+            .encode(&mut buf);
+            assert_eq!(buf.len(), 21);
+            assert_eq!(buf[0], CONTROL_MSG_INJECT_SCROLL_EVENT);
+            assert_eq!(&buf[13..15], &i16::MAX.to_be_bytes());
+            assert_eq!(&buf[15..17], &(-i16::MAX).to_be_bytes());
+            assert_eq!(&buf[17..21], &0u32.to_be_bytes());
+        }
+
+        #[test]
+        fn encodes_rotate_device_as_1_byte() {
+            let mut buf = Vec::new();
+            ControlMessage::RotateDevice.encode(&mut buf);
+            assert_eq!(buf, vec![CONTROL_MSG_ROTATE_DEVICE]);
         }
     }
 }
