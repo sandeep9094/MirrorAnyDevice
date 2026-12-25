@@ -444,6 +444,8 @@ pub enum SessionEvent {
         /// Updated video height in pixels.
         height: u32,
     },
+    /// Active H.264 decoder backend (e.g. `"videotoolbox"`, `"d3d11va"`, `"vaapi"`, `"software"`).
+    DecoderBackend(&'static str),
     /// A stdout/stderr log line from `scrcpy-server`.
     Log(String),
     /// Session ended cleanly (`error: None`) or due to a failure.
@@ -676,10 +678,14 @@ where
     });
 
     let (pkt_tx, pkt_rx) = mpsc::sync_channel::<DecoderInput>(DECODER_QUEUE_CAPACITY);
-    let decoder_handle = match decoder::spawn_decoder_thread(pkt_rx, latest_frame, on_frame) {
-        Ok(handle) => handle,
-        Err(err) => return Some(format!("Failed to start video decoder: {err}")),
-    };
+    let backend_cb = Arc::clone(on_event);
+    let decoder_handle =
+        match decoder::spawn_decoder_thread(pkt_rx, latest_frame, on_frame, move |backend| {
+            backend_cb(SessionEvent::DecoderBackend(backend));
+        }) {
+            Ok(handle) => handle,
+            Err(err) => return Some(format!("Failed to start video decoder: {err}")),
+        };
 
     let mut merger = ConfigMerger::new();
     let mut read_error: Option<String> = None;

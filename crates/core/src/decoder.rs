@@ -1,6 +1,9 @@
-//! Software H.264 decoding and RGBA conversion backed by `ffmpeg-next`.
+//! H.264 decoding (hardware-accelerated when available, with software fallback)
+//! and RGBA conversion backed by `ffmpeg-next`.
 
+use std::ffi::CString;
 use std::io;
+use std::ptr;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -10,11 +13,23 @@ use ffmpeg_next::format::Pixel;
 use ffmpeg_next::software::scaling::{
     context::Context as ScalerContext, flag::Flags as ScaleFlags,
 };
+use ffmpeg_next::sys;
 use ffmpeg_next::util::frame::video::Video as AvVideoFrame;
 use ffmpeg_next::{Packet as AvPacket, decoder, error as av_error};
 use thiserror::Error;
 
 use crate::protocol::MediaPacket;
+
+const SOFTWARE_BACKEND: &str = "software";
+
+#[cfg(target_os = "macos")]
+const HW_BACKENDS: &[&str] = &["videotoolbox"];
+#[cfg(target_os = "windows")]
+const HW_BACKENDS: &[&str] = &["d3d11va"];
+#[cfg(target_os = "linux")]
+const HW_BACKENDS: &[&str] = &["vaapi"];
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+const HW_BACKENDS: &[&str] = &[];
 
 static FFMPEG_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
@@ -112,9 +127,13 @@ pub enum DecoderInput {
     },
 }
 
-/// Software H.264 decoder backed by `ffmpeg-next`.
+/// H.264 decoder backed by `ffmpeg-next` with OS hardware acceleration and
+/// automatic software fallback.
 pub struct H264Decoder {
     decoder: decoder::Video,
+    backend: &'static str,
+    hw_pix_fmt: Option<Pixel>,
+    sw_frame: AvVideoFrame,
     scaler: Option<(ScalerSpec, ScalerContext)>,
     decoded: AvVideoFrame,
     rgba: AvVideoFrame,
@@ -128,43 +147,101 @@ struct ScalerSpec {
 }
 
 impl H264Decoder {
-    /// Initialize FFmpeg and open the built-in software H.264 decoder.
+    /// Initialize FFmpeg and open an H.264 decoder, preferring the OS hardware
+    /// backend (`videotoolbox`, `d3d11va`, or `vaapi`) with software fallback.
     ///
     /// # Errors
     /// - Returns [`DecoderError::Init`] if FFmpeg initialization fails.
     /// - Returns [`DecoderError::CodecNotFound`] if the H.264 decoder is unavailable.
     /// - Returns [`DecoderError::Ffmpeg`] if opening the decoder context fails.
     pub fn new() -> Result<Self, DecoderError> {
+        Self::open(true)
+    }
+
+    /// Initialize FFmpeg and open the built-in software H.264 decoder directly.
+    ///
+    /// # Errors
+    /// - Returns [`DecoderError::Init`] if FFmpeg initialization fails.
+    /// - Returns [`DecoderError::CodecNotFound`] if the H.264 decoder is unavailable.
+    /// - Returns [`DecoderError::Ffmpeg`] if opening the decoder context fails.
+    pub fn new_software() -> Result<Self, DecoderError> {
+        Self::open(false)
+    }
+
+    fn open(prefer_hw: bool) -> Result<Self, DecoderError> {
         ensure_ffmpeg_init()?;
 
-        // Prefer the built-in software H.264 decoder explicitly in Phase 1.
         let codec = decoder::find_by_name("h264")
             .or_else(|| decoder::find(Id::H264))
             .ok_or(DecoderError::CodecNotFound)?;
+
+        if prefer_hw {
+            let mut hw_context = codec::context::Context::new_with_codec(codec);
+            if let Some((backend, hw_pix_fmt)) = try_attach_hw_device(&mut hw_context, codec)
+                && let Ok(decoder) = hw_context.decoder().video()
+            {
+                return Ok(Self {
+                    decoder,
+                    backend,
+                    hw_pix_fmt: Some(hw_pix_fmt),
+                    sw_frame: AvVideoFrame::empty(),
+                    scaler: None,
+                    decoded: AvVideoFrame::empty(),
+                    rgba: AvVideoFrame::empty(),
+                });
+            }
+        }
 
         let context = codec::context::Context::new_with_codec(codec);
         let decoder = context.decoder().video()?;
 
         Ok(Self {
             decoder,
+            backend: SOFTWARE_BACKEND,
+            hw_pix_fmt: None,
+            sw_frame: AvVideoFrame::empty(),
             scaler: None,
             decoded: AvVideoFrame::empty(),
             rgba: AvVideoFrame::empty(),
         })
     }
 
+    /// Name of the active decoding backend (`"videotoolbox"`, `"d3d11va"`,
+    /// `"vaapi"`, or `"software"`).
+    #[must_use]
+    pub fn backend_name(&self) -> &'static str {
+        self.backend
+    }
+
     /// Reset decoder state (e.g., after a `scrcpy` session resize/rotation change).
     pub fn flush(&mut self) {
         self.decoder.flush();
         self.scaler = None;
+        self.sw_frame = AvVideoFrame::empty();
         self.rgba = AvVideoFrame::empty();
     }
 
     /// Decode one H.264 Annex-B media packet and emit any ready RGBA frames.
     ///
+    /// If hardware decoding fails at runtime, falls back once to software
+    /// decoding and retries the packet.
+    ///
     /// # Errors
     /// Returns [`DecoderError::Ffmpeg`] or [`DecoderError::InvalidFrameDimensions`] on failure.
     pub fn decode_packet(&mut self, packet: &MediaPacket) -> Result<Vec<VideoFrame>, DecoderError> {
+        match self.decode_packet_inner(packet) {
+            Err(DecoderError::Ffmpeg(_)) if self.hw_pix_fmt.is_some() => {
+                *self = Self::new_software()?;
+                self.decode_packet_inner(packet)
+            }
+            other => other,
+        }
+    }
+
+    fn decode_packet_inner(
+        &mut self,
+        packet: &MediaPacket,
+    ) -> Result<Vec<VideoFrame>, DecoderError> {
         let mut av_packet = AvPacket::copy(&packet.data);
         if let Some(pts) = packet.pts_us {
             av_packet.set_pts(i64::try_from(pts).ok());
@@ -197,9 +274,36 @@ impl H264Decoder {
                 Err(err) => return Err(err.into()),
             }
 
-            let width = self.decoded.width();
-            let height = self.decoded.height();
-            let format = self.decoded.format();
+            // Read PTS before hw-to-sw transfer, since av_hwframe_transfer_data does not copy PTS.
+            let pts_us = self.decoded.pts().and_then(|p| u64::try_from(p).ok());
+
+            // shortcut: transfer HW frames to CPU via av_hwframe_transfer_data and scale to RGBA8;
+            // upgrade to zero-copy wgpu GPU texture import only if profiling shows copy overhead.
+            let src_frame: &AvVideoFrame = if Some(self.decoded.format()) == self.hw_pix_fmt {
+                // Reset sw_frame buffers before transfer so rotation/resize changes don't fail.
+                unsafe { sys::av_frame_unref(self.sw_frame.as_mut_ptr()) };
+                let rc = unsafe {
+                    sys::av_hwframe_transfer_data(
+                        self.sw_frame.as_mut_ptr(),
+                        self.decoded.as_ptr(),
+                        0,
+                    )
+                };
+                if rc < 0 {
+                    return Err(ffmpeg_next::Error::from(rc).into());
+                }
+                &self.sw_frame
+            } else {
+                // FFmpeg fell back internally via get_format; report software honestly.
+                if self.hw_pix_fmt.is_some() {
+                    self.backend = SOFTWARE_BACKEND;
+                }
+                &self.decoded
+            };
+
+            let width = src_frame.width();
+            let height = src_frame.height();
+            let format = src_frame.format();
             if width == 0 || height == 0 {
                 return Err(DecoderError::InvalidFrameDimensions { width, height });
             }
@@ -227,9 +331,8 @@ impl H264Decoder {
                     &mut self.scaler.insert((spec, ctx)).1
                 }
             };
-            scaler.run(&self.decoded, &mut self.rgba)?;
+            scaler.run(src_frame, &mut self.rgba)?;
 
-            let pts_us = self.decoded.pts().and_then(|p| u64::try_from(p).ok());
             frames.push(VideoFrame {
                 width,
                 height,
@@ -239,6 +342,110 @@ impl H264Decoder {
         }
         Ok(frames)
     }
+}
+
+fn try_attach_hw_device(
+    codec_ctx: &mut codec::context::Context,
+    codec: ffmpeg_next::Codec,
+) -> Option<(&'static str, Pixel)> {
+    for &name in HW_BACKENDS {
+        let Ok(c_name) = CString::new(name) else {
+            continue;
+        };
+        let dev_type = unsafe { sys::av_hwdevice_find_type_by_name(c_name.as_ptr()) };
+        if dev_type == sys::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE {
+            continue;
+        }
+        let Some(hw_pix_fmt) = find_hw_pix_fmt(unsafe { codec.as_ptr() }, dev_type) else {
+            continue;
+        };
+
+        let mut hw_device_ctx: *mut sys::AVBufferRef = ptr::null_mut();
+        let rc = unsafe {
+            sys::av_hwdevice_ctx_create(
+                &raw mut hw_device_ctx,
+                dev_type,
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if rc < 0 || hw_device_ctx.is_null() {
+            continue;
+        }
+
+        // Transfer ownership of hw_device_ctx to AVCodecContext so avcodec_free_context frees it.
+        unsafe {
+            let ctx_ptr = codec_ctx.as_mut_ptr();
+            (*ctx_ptr).hw_device_ctx = hw_device_ctx;
+            (*ctx_ptr).get_format = Some(get_hw_format);
+        }
+        return Some((name, Pixel::from(hw_pix_fmt)));
+    }
+    None
+}
+
+fn find_hw_pix_fmt(
+    codec: *const sys::AVCodec,
+    dev_type: sys::AVHWDeviceType,
+) -> Option<sys::AVPixelFormat> {
+    if codec.is_null() {
+        return None;
+    }
+    let method_flag = sys::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32;
+    let mut index = 0_i32;
+    loop {
+        let cfg = unsafe { sys::avcodec_get_hw_config(codec, index) };
+        if cfg.is_null() {
+            return None;
+        }
+        let cfg = unsafe { &*cfg };
+        if (cfg.methods & method_flag) != 0
+            && cfg.device_type == dev_type
+            && cfg.pix_fmt != sys::AVPixelFormat::AV_PIX_FMT_NONE
+        {
+            return Some(cfg.pix_fmt);
+        }
+        index = index.saturating_add(1);
+    }
+}
+
+unsafe extern "C" fn get_hw_format(
+    ctx: *mut sys::AVCodecContext,
+    pix_fmts: *const sys::AVPixelFormat,
+) -> sys::AVPixelFormat {
+    if ctx.is_null() || pix_fmts.is_null() {
+        return sys::AVPixelFormat::AV_PIX_FMT_NONE;
+    }
+    let target = unsafe {
+        let hw_ref = (*ctx).hw_device_ctx;
+        let codec = (*ctx).codec;
+        if hw_ref.is_null() || (*hw_ref).data.is_null() || codec.is_null() {
+            None
+        } else {
+            #[expect(
+                clippy::cast_ptr_alignment,
+                reason = "AVBufferRef::data for hw_device_ctx is allocated by av_malloc for AVHWDeviceContext"
+            )]
+            let dev_ctx = &*((*hw_ref).data.cast::<sys::AVHWDeviceContext>());
+            find_hw_pix_fmt(codec, dev_ctx.type_)
+        }
+    };
+
+    let mut cur = pix_fmts;
+    let mut first = sys::AVPixelFormat::AV_PIX_FMT_NONE;
+    unsafe {
+        while *cur != sys::AVPixelFormat::AV_PIX_FMT_NONE {
+            if first == sys::AVPixelFormat::AV_PIX_FMT_NONE {
+                first = *cur;
+            }
+            if Some(*cur) == target {
+                return *cur;
+            }
+            cur = cur.add(1);
+        }
+    }
+    first
 }
 
 fn copy_tight_rgba(frame: &AvVideoFrame, width: u32, height: u32) -> Vec<u8> {
@@ -262,22 +469,27 @@ fn copy_tight_rgba(frame: &AvVideoFrame, width: u32, height: u32) -> Vec<u8> {
 }
 
 /// Spawn a dedicated thread that decodes incoming H.264 packets into `latest_frame`.
-/// `on_frame` is invoked whenever a new frame is stored (e.g. to request a UI repaint).
+/// `on_frame` is invoked whenever a new frame is stored (e.g. to request a UI repaint),
+/// and `on_backend` is invoked with the active decoder backend name on startup and on fallback.
 ///
 /// # Errors
 /// Returns [`DecoderError::ThreadSpawn`] if spawning the OS thread fails.
-pub fn spawn_decoder_thread<F>(
+pub fn spawn_decoder_thread<F, B>(
     rx: Receiver<DecoderInput>,
     latest_frame: Arc<LatestFrame>,
     on_frame: F,
+    on_backend: B,
 ) -> Result<JoinHandle<Result<(), DecoderError>>, DecoderError>
 where
     F: Fn() + Send + 'static,
+    B: Fn(&'static str) + Send + 'static,
 {
     let handle = thread::Builder::new()
         .name("mirror-h264-decoder".to_owned())
         .spawn(move || {
             let mut decoder = H264Decoder::new()?;
+            let mut reported_backend = decoder.backend_name();
+            on_backend(reported_backend);
 
             for msg in rx {
                 match msg {
@@ -286,6 +498,11 @@ where
                     }
                     DecoderInput::Packet(packet) => {
                         let frames = decoder.decode_packet(&packet)?;
+                        let current_backend = decoder.backend_name();
+                        if current_backend != reported_backend {
+                            reported_backend = current_backend;
+                            on_backend(reported_backend);
+                        }
                         for frame in frames {
                             latest_frame.store(frame);
                             on_frame();
@@ -378,99 +595,135 @@ mod tests {
 
         #[test]
         fn decodes_synthetic_red_h264_frame_to_rgba() {
-            let Some(data) = encode_synthetic_h264("red", "64x48") else {
+            let Some(data) = encode_synthetic_h264("red", "320x240") else {
                 return;
             };
-            let mut decoder = H264Decoder::new().unwrap();
+            for mut decoder in [
+                H264Decoder::new().unwrap(),
+                H264Decoder::new_software().unwrap(),
+            ] {
+                assert!(matches!(
+                    decoder.backend_name(),
+                    "videotoolbox" | "d3d11va" | "vaapi" | "software"
+                ));
 
-            let mut frames = decoder
-                .decode_packet(&MediaPacket {
-                    pts_us: Some(33_333),
-                    is_config: false,
-                    is_key_frame: true,
-                    data,
-                })
-                .unwrap();
-            frames.extend(decoder.finish().unwrap());
+                let mut frames = decoder
+                    .decode_packet(&MediaPacket {
+                        pts_us: Some(33_333),
+                        is_config: false,
+                        is_key_frame: true,
+                        data: data.clone(),
+                    })
+                    .unwrap();
+                frames.extend(decoder.finish().unwrap());
 
-            let first = &frames[0];
-            assert_eq!(
-                (first.width, first.height, first.rgba.len(), first.rgba[3]),
-                (64, 48, 64 * 48 * 4, 255)
-            );
-            assert!(
-                first.rgba[0] > 200 && first.rgba[1] < 50 && first.rgba[2] < 50,
-                "expected red pixel, got rgba={:?}",
-                &first.rgba[..4]
-            );
+                let first = &frames[0];
+                assert_eq!(
+                    (first.width, first.height, first.rgba.len(), first.rgba[3]),
+                    (320, 240, 320 * 240 * 4, 255)
+                );
+                assert!(
+                    first.rgba[0] > 200 && first.rgba[1] < 50 && first.rgba[2] < 50,
+                    "expected red pixel from {}, got rgba={:?}",
+                    decoder.backend_name(),
+                    &first.rgba[..4]
+                );
+            }
         }
 
         #[test]
         fn handles_rotation_dimension_change_without_output_changed_error() {
-            let Some(landscape) = encode_synthetic_h264("red", "64x48") else {
+            let Some(landscape) = encode_synthetic_h264("red", "320x240") else {
                 return;
             };
-            let Some(portrait) = encode_synthetic_h264("blue", "48x64") else {
+            let Some(portrait) = encode_synthetic_h264("blue", "240x320") else {
                 return;
             };
 
-            // Path 1: rotation with explicit flush() (mirrors SessionChanged handling).
+            for (mut decoder, mut decoder2) in [
+                (H264Decoder::new().unwrap(), H264Decoder::new().unwrap()),
+                (
+                    H264Decoder::new_software().unwrap(),
+                    H264Decoder::new_software().unwrap(),
+                ),
+            ] {
+                // Path 1: rotation with explicit flush() (mirrors SessionChanged handling).
+                let mut first_frames = decoder
+                    .decode_packet(&MediaPacket {
+                        pts_us: Some(0),
+                        is_config: false,
+                        is_key_frame: true,
+                        data: landscape.clone(),
+                    })
+                    .unwrap();
+                first_frames.extend(decoder.finish().unwrap());
+                assert_eq!((first_frames[0].width, first_frames[0].height), (320, 240));
+
+                decoder.flush();
+                let mut second_frames = decoder
+                    .decode_packet(&MediaPacket {
+                        pts_us: Some(33_333),
+                        is_config: false,
+                        is_key_frame: true,
+                        data: portrait.clone(),
+                    })
+                    .unwrap();
+                second_frames.extend(decoder.finish().unwrap());
+                let rotated = second_frames
+                    .pop()
+                    .expect("expected decoded portrait frame after flush");
+                assert_eq!(
+                    (rotated.width, rotated.height, rotated.rgba.len()),
+                    (240, 320, 240 * 320 * 4)
+                );
+
+                // Path 2: direct dimension change without flush() (tests scaler/sw_frame reset).
+                let first = decoder2
+                    .decode_packet(&MediaPacket {
+                        pts_us: Some(0),
+                        is_config: false,
+                        is_key_frame: true,
+                        data: landscape.clone(),
+                    })
+                    .unwrap();
+                let second = decoder2
+                    .decode_packet(&MediaPacket {
+                        pts_us: Some(33_333),
+                        is_config: false,
+                        is_key_frame: true,
+                        data: portrait.clone(),
+                    })
+                    .unwrap();
+                let mut all = first;
+                all.extend(second);
+                all.extend(decoder2.finish().unwrap());
+                let last = all.pop().expect("expected decoded portrait frame");
+                assert_eq!(
+                    (last.width, last.height, last.rgba.len()),
+                    (240, 320, 240 * 320 * 4)
+                );
+            }
+        }
+
+        #[test]
+        fn falls_back_to_software_when_hw_rejects_tiny_frame() {
+            let Some(tiny) = encode_synthetic_h264("red", "64x48") else {
+                return;
+            };
             let mut decoder = H264Decoder::new().unwrap();
-            let mut first_frames = decoder
+            let mut frames = decoder
                 .decode_packet(&MediaPacket {
                     pts_us: Some(0),
                     is_config: false,
                     is_key_frame: true,
-                    data: landscape.clone(),
+                    data: tiny,
                 })
                 .unwrap();
-            first_frames.extend(decoder.finish().unwrap());
-            assert_eq!((first_frames[0].width, first_frames[0].height), (64, 48));
-
-            decoder.flush();
-            let mut second_frames = decoder
-                .decode_packet(&MediaPacket {
-                    pts_us: Some(33_333),
-                    is_config: false,
-                    is_key_frame: true,
-                    data: portrait.clone(),
-                })
-                .unwrap();
-            second_frames.extend(decoder.finish().unwrap());
-            let rotated = second_frames
-                .pop()
-                .expect("expected decoded portrait frame after flush");
-            assert_eq!(
-                (rotated.width, rotated.height, rotated.rgba.len()),
-                (48, 64, 48 * 64 * 4)
-            );
-
-            // Path 2: direct dimension change without flush() (tests scaler rebuild resets rgba).
-            let mut decoder2 = H264Decoder::new().unwrap();
-            let first = decoder2
-                .decode_packet(&MediaPacket {
-                    pts_us: Some(0),
-                    is_config: false,
-                    is_key_frame: true,
-                    data: landscape,
-                })
-                .unwrap();
-            let second = decoder2
-                .decode_packet(&MediaPacket {
-                    pts_us: Some(33_333),
-                    is_config: false,
-                    is_key_frame: true,
-                    data: portrait,
-                })
-                .unwrap();
-            let mut all = first;
-            all.extend(second);
-            all.extend(decoder2.finish().unwrap());
-            let last = all.pop().expect("expected decoded portrait frame");
-            assert_eq!(
-                (last.width, last.height, last.rgba.len()),
-                (48, 64, 48 * 64 * 4)
-            );
+            frames.extend(decoder.finish().unwrap());
+            assert_eq!((frames[0].width, frames[0].height), (64, 48));
+            if cfg!(target_os = "macos") {
+                assert_eq!(decoder.backend_name(), "software");
+            }
         }
     }
 }

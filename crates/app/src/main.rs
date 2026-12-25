@@ -54,6 +54,7 @@ struct MirrorApp {
     video_texture: Option<egui::TextureHandle>,
     error_message: Option<String>,
     last_log: Option<String>,
+    decoder_backend: Option<&'static str>,
 }
 
 impl MirrorApp {
@@ -69,6 +70,7 @@ impl MirrorApp {
             video_texture: None,
             error_message: None,
             last_log: None,
+            decoder_backend: None,
         };
         app.refresh_devices();
         app
@@ -172,6 +174,7 @@ impl MirrorApp {
 
         self.error_message = None;
         self.last_log = None;
+        self.decoder_backend = None;
         self.latest_frame.clear();
         self.video_texture = None;
         self.stream_state = StreamState::Starting;
@@ -210,6 +213,8 @@ impl MirrorApp {
         if let Some(session) = &self.session {
             session.request_stop();
             self.stream_state = StreamState::Stopping;
+            self.video_texture = None;
+            self.latest_frame.clear();
         }
     }
 
@@ -243,6 +248,9 @@ impl MirrorApp {
                             *cur_h = height;
                         }
                     }
+                    SessionEvent::DecoderBackend(backend) => {
+                        self.decoder_backend = Some(backend);
+                    }
                     SessionEvent::Log(line) => {
                         self.last_log = Some(line);
                     }
@@ -251,6 +259,7 @@ impl MirrorApp {
                             self.error_message = Some(err);
                         }
                         self.stream_state = StreamState::Idle;
+                        self.decoder_backend = None;
                         ended = true;
                     }
                 }
@@ -263,10 +272,16 @@ impl MirrorApp {
             }
             self.event_rx = None;
             self.latest_frame.clear();
+            self.video_texture = None;
+            self.last_log = None;
+            self.decoder_backend = None;
         }
     }
 
     fn upload_latest_frame(&mut self, ctx: &egui::Context) {
+        if matches!(self.stream_state, StreamState::Idle | StreamState::Stopping) {
+            return;
+        }
         let Some(frame) = self.latest_frame.take() else {
             return;
         };
@@ -392,7 +407,12 @@ impl MirrorApp {
             height,
         } = &self.stream_state
         {
-            ui.small(format!("{device_name} · {width}×{height} · H.264"));
+            match self.decoder_backend {
+                Some(backend) => ui.small(format!(
+                    "{device_name} · {width}×{height} · H.264 ({backend})"
+                )),
+                None => ui.small(format!("{device_name} · {width}×{height} · H.264")),
+            };
         } else if let Some(log) = &self.last_log
             && self.stream_state == StreamState::Starting
         {
@@ -501,6 +521,51 @@ mod tests {
                 fit_aspect(egui::vec2(500.0, 900.0), [0, 640]),
                 egui::Vec2::ZERO
             );
+        }
+    }
+
+    mod session_reset {
+        use super::*;
+        use mirror_core::decoder::VideoFrame;
+
+        #[test]
+        fn ended_event_resets_app_to_idle_and_clears_frame_state() {
+            let (tx, rx) = mpsc::channel();
+            let latest_frame = Arc::new(LatestFrame::new());
+            latest_frame.store(VideoFrame {
+                width: 4,
+                height: 4,
+                rgba: vec![255; 64],
+                pts_us: Some(1),
+            });
+
+            let mut app = MirrorApp {
+                adb: None,
+                device_status: DeviceStatus::None,
+                selected_serial: None,
+                stream_state: StreamState::Connected {
+                    device_name: "Pixel".to_owned(),
+                    width: 1080,
+                    height: 2400,
+                },
+                session: None,
+                event_rx: Some(rx),
+                latest_frame,
+                video_texture: None,
+                error_message: None,
+                last_log: Some("server started".to_owned()),
+                decoder_backend: Some("videotoolbox"),
+            };
+
+            tx.send(SessionEvent::Ended { error: None }).unwrap();
+            app.poll_events();
+
+            assert_eq!(app.stream_state, StreamState::Idle);
+            assert!(app.event_rx.is_none());
+            assert!(app.last_log.is_none());
+            assert!(app.decoder_backend.is_none());
+            assert!(app.video_texture.is_none());
+            assert_eq!(app.latest_frame.take(), None);
         }
     }
 }
