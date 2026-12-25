@@ -16,7 +16,7 @@ No APK is installed on the phone. MirrorAnyDevice uses USB debugging (`adb`) to 
 - [x] **Phase 1:** Core USB mirroring (`adb` discovery & bundled Platform-Tools, verified `scrcpy-server v5.0.1`, H.264 stream demuxing, `egui`/`eframe` UI, rotation, and clean shutdown)
 - [x] **Phase 2:** Hardware video decoding (`VideoToolbox`, `D3D11VA`, `VAAPI`) with software fallback (`VideoToolbox` + fallback verified on macOS; `D3D11VA`/`VAAPI` untested on target OSes)
 - [x] **Phase 3:** Touch, scroll, keyboard input injection, rotation, and device control icons (`Back`, `Home`, `Recents`, `Power`, `Vol+`, `Vol-`, `Rotate`)
-- [ ] **Phase 4:** Automatic reconnect and error recovery
+- [x] **Phase 4:** Automatic reconnect and error recovery (exponential backoff, live countdown, auto status refresh, and user-friendly errors)
 - [ ] **Phase 5:** Audio forwarding (Opus decoding, `cpal` playback)
 - [ ] **Phase 6:** Multiple simultaneous devices, OS packaging (`.dmg`, Windows installer/portable `.exe`, Linux bundle), code signing / notarization, and CI (including bundling FFmpeg shared libraries)
 

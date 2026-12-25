@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,7 +19,7 @@ use thiserror::Error;
 
 use crate::adb::{AdbClient, AdbError};
 use crate::decoder::{self, DecoderInput, LatestFrame};
-use crate::protocol::{self, ConfigMerger, ControlMessage, KeyAction, StreamEvent};
+use crate::protocol::{self, ConfigMerger, ControlMessage, KeyAction, ProtocolError, StreamEvent};
 
 /// Version string passed as the first argument to `com.genymobile.scrcpy.Server`.
 pub const SCRCPY_VERSION: &str = "5.0.1";
@@ -37,6 +37,9 @@ const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const STOP_GRACE_PERIOD: Duration = Duration::from_secs(1);
 const DECODER_QUEUE_CAPACITY: usize = 16;
 const CONTROL_QUEUE_CAPACITY: usize = 64;
+const MAX_RECONNECT_ATTEMPTS: u32 = 5;
+const MAX_BACKOFF_SECS: u64 = 15;
+const HEALTHY_SESSION_RESET_SECS: u64 = 5;
 
 static SCID_COUNTER: AtomicU32 = AtomicU32::new(1);
 
@@ -92,6 +95,20 @@ pub enum ServerError {
         /// Recent lines captured from server stdout/stderr.
         logs: String,
     },
+}
+
+impl ServerError {
+    /// Return `true` when this error may recover on automatic reconnect.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::ServerJarNotFound { .. } | Self::ChecksumMismatch { .. } | Self::Cancelled => {
+                false
+            }
+            Self::Adb(err) => err.is_retryable(),
+            Self::Io(_) | Self::ExitedEarly { .. } | Self::AcceptTimeout { .. } => true,
+        }
+    }
 }
 
 /// Locate the local `scrcpy-server-v5.0.1` binary.
@@ -463,6 +480,17 @@ pub enum SessionEvent {
     },
     /// Active H.264 decoder backend (e.g. `"videotoolbox"`, `"d3d11va"`, `"vaapi"`, `"software"`).
     DecoderBackend(&'static str),
+    /// Transient disconnect or startup failure; session is waiting before reconnecting.
+    Reconnecting {
+        /// 1-based reconnect attempt number about to be tried.
+        attempt: u32,
+        /// Maximum reconnect attempts before giving up.
+        max_attempts: u32,
+        /// Delay before the next reconnect attempt, in seconds.
+        delay_secs: u64,
+        /// Human-readable reason the previous attempt stopped.
+        reason: String,
+    },
     /// A stdout/stderr log line from `scrcpy-server`.
     Log(String),
     /// Session ended cleanly (`error: None`) or due to a failure.
@@ -480,6 +508,7 @@ struct SessionTarget {
 
 struct SessionControl {
     cancel: Arc<AtomicBool>,
+    cancel_cv: Arc<(Mutex<bool>, Condvar)>,
     shutdown_sockets: Arc<Mutex<Vec<TcpStream>>>,
     control_tx: Arc<Mutex<Option<SyncSender<ControlMessage>>>>,
 }
@@ -514,18 +543,20 @@ impl MirrorSession {
             serial,
             server_path,
         };
-        let (control_tx, control_rx) = mpsc::sync_channel::<ControlMessage>(CONTROL_QUEUE_CAPACITY);
         let control = SessionControl {
             cancel: Arc::new(AtomicBool::new(false)),
+            cancel_cv: Arc::new((Mutex::new(false), Condvar::new())),
             shutdown_sockets: Arc::new(Mutex::new(Vec::new())),
-            control_tx: Arc::new(Mutex::new(Some(control_tx))),
+            control_tx: Arc::new(Mutex::new(None)),
         };
         let worker_control = SessionControl {
             cancel: Arc::clone(&control.cancel),
+            cancel_cv: Arc::clone(&control.cancel_cv),
             shutdown_sockets: Arc::clone(&control.shutdown_sockets),
             control_tx: Arc::clone(&control.control_tx),
         };
         let on_event = Arc::new(on_event);
+        let on_frame = Arc::new(Mutex::new(on_frame));
 
         let worker = thread::Builder::new()
             .name("mirror-session".to_owned())
@@ -533,9 +564,8 @@ impl MirrorSession {
                 run_mirror_session(
                     &target,
                     &worker_control,
-                    control_rx,
-                    latest_frame,
-                    on_frame,
+                    &latest_frame,
+                    &on_frame,
                     &on_event,
                 );
             })?;
@@ -547,7 +577,7 @@ impl MirrorSession {
     }
 
     /// Queue a control message for the device without blocking the UI thread.
-    /// Returns `false` if the session has ended or the control queue is full.
+    /// Returns `false` if the session has ended, is reconnecting, or the control queue is full.
     #[must_use]
     pub fn send_control(&self, msg: ControlMessage) -> bool {
         let guard = self
@@ -580,6 +610,12 @@ impl MirrorSession {
     /// Follow up with [`Self::stop`] once [`SessionEvent::Ended`] arrives or during app shutdown.
     pub fn request_stop(&self) {
         self.control.cancel.store(true, Ordering::Relaxed);
+        {
+            let (lock, cv) = &*self.control.cancel_cv;
+            let mut cancelled = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            *cancelled = true;
+            cv.notify_all();
+        }
         {
             let mut tx_guard = self
                 .control
@@ -620,34 +656,155 @@ impl Drop for MirrorSession {
     }
 }
 
+#[derive(Debug)]
+struct StreamFailure {
+    message: String,
+    retryable: bool,
+}
+
+enum AttemptResult {
+    Cancelled,
+    Failed {
+        connected_at: Option<Instant>,
+        failure: StreamFailure,
+    },
+}
+
+fn backoff_delay(attempt: u32) -> Option<Duration> {
+    if attempt == 0 || attempt > MAX_RECONNECT_ATTEMPTS {
+        return None;
+    }
+    let shift = attempt.saturating_sub(1).min(4);
+    let secs = (1_u64 << shift).min(MAX_BACKOFF_SECS);
+    Some(Duration::from_secs(secs))
+}
+
+fn should_reset_attempts(connected_at: Option<Instant>) -> bool {
+    connected_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(HEALTHY_SESSION_RESET_SECS))
+}
+
+fn wait_or_cancel(cancel_cv: &(Mutex<bool>, Condvar), delay: Duration) -> bool {
+    let (lock, cv) = cancel_cv;
+    let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let (guard, _) = cv
+        .wait_timeout_while(guard, delay, |cancelled| !*cancelled)
+        .unwrap_or_else(PoisonError::into_inner);
+    *guard
+}
+
 fn run_mirror_session<FFrame, FEvent>(
     target: &SessionTarget,
     control: &SessionControl,
-    control_rx: mpsc::Receiver<ControlMessage>,
-    latest_frame: Arc<LatestFrame>,
-    on_frame: FFrame,
+    latest_frame: &Arc<LatestFrame>,
+    on_frame: &Arc<Mutex<FFrame>>,
     on_event: &Arc<FEvent>,
 ) where
     FFrame: Fn() + Send + 'static,
     FEvent: Fn(SessionEvent) + Send + Sync + 'static,
 {
-    on_event(SessionEvent::Starting);
+    let mut attempt = 0_u32;
 
+    loop {
+        if control.cancel.load(Ordering::Relaxed) {
+            on_event(SessionEvent::Ended { error: None });
+            return;
+        }
+
+        on_event(SessionEvent::Starting);
+
+        let frame_cb_ref = Arc::clone(on_frame);
+        match run_single_attempt(
+            target,
+            control,
+            Arc::clone(latest_frame),
+            move || {
+                let guard = frame_cb_ref.lock().unwrap_or_else(PoisonError::into_inner);
+                guard();
+            },
+            on_event,
+        ) {
+            AttemptResult::Cancelled => {
+                on_event(SessionEvent::Ended { error: None });
+                return;
+            }
+            AttemptResult::Failed {
+                connected_at,
+                failure,
+            } => {
+                if !failure.retryable {
+                    on_event(SessionEvent::Ended {
+                        error: Some(failure.message),
+                    });
+                    return;
+                }
+
+                if should_reset_attempts(connected_at) {
+                    attempt = 0;
+                }
+                attempt = attempt.saturating_add(1);
+
+                let Some(delay) = backoff_delay(attempt) else {
+                    on_event(SessionEvent::Ended {
+                        error: Some(failure.message),
+                    });
+                    return;
+                };
+
+                on_event(SessionEvent::Reconnecting {
+                    attempt,
+                    max_attempts: MAX_RECONNECT_ATTEMPTS,
+                    delay_secs: delay.as_secs(),
+                    reason: failure.message,
+                });
+
+                if wait_or_cancel(&control.cancel_cv, delay) {
+                    on_event(SessionEvent::Ended { error: None });
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn spawn_log_forwarder<FEvent>(
+    on_event: &Arc<FEvent>,
+) -> io::Result<(Sender<String>, JoinHandle<()>)>
+where
+    FEvent: Fn(SessionEvent) + Send + Sync + 'static,
+{
     let (log_tx, log_rx) = mpsc::channel::<String>();
     let log_forward_cb = Arc::clone(on_event);
-    let log_forwarder = match thread::Builder::new()
+    let handle = thread::Builder::new()
         .name("mirror-log-forward".to_owned())
         .spawn(move || {
             for line in log_rx {
                 log_forward_cb(SessionEvent::Log(line));
             }
-        }) {
-        Ok(handle) => handle,
+        })?;
+    Ok((log_tx, handle))
+}
+
+fn run_single_attempt<FFrame, FEvent>(
+    target: &SessionTarget,
+    control: &SessionControl,
+    latest_frame: Arc<LatestFrame>,
+    on_frame: FFrame,
+    on_event: &Arc<FEvent>,
+) -> AttemptResult
+where
+    FFrame: Fn() + Send + 'static,
+    FEvent: Fn(SessionEvent) + Send + Sync + 'static,
+{
+    let (log_tx, log_forwarder) = match spawn_log_forwarder(on_event) {
+        Ok(pair) => pair,
         Err(err) => {
-            on_event(SessionEvent::Ended {
-                error: Some(format!("Failed to spawn log forwarder thread: {err}")),
-            });
-            return;
+            return AttemptResult::Failed {
+                connected_at: None,
+                failure: StreamFailure {
+                    message: format!("Failed to spawn log forwarder thread: {err}"),
+                    retryable: false,
+                },
+            };
         }
     };
 
@@ -661,35 +818,25 @@ fn run_mirror_session<FFrame, FEvent>(
         Ok(pair) => pair,
         Err(err) => {
             let _ = log_forwarder.join();
-            let error = if matches!(err, ServerError::Cancelled)
-                || control.cancel.load(Ordering::Relaxed)
-            {
-                None
-            } else {
-                Some(err.to_string())
+            if matches!(err, ServerError::Cancelled) || control.cancel.load(Ordering::Relaxed) {
+                return AttemptResult::Cancelled;
+            }
+            return AttemptResult::Failed {
+                connected_at: None,
+                failure: StreamFailure {
+                    retryable: err.is_retryable(),
+                    message: err.to_string(),
+                },
             };
-            on_event(SessionEvent::Ended { error });
-            return;
         }
     };
 
-    {
-        let mut guard = control
-            .shutdown_sockets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Ok(cloned) = streams.video.try_clone() {
-            guard.push(cloned);
-        }
-        if let Ok(cloned) = streams.control.try_clone() {
-            guard.push(cloned);
-        }
-    }
-
+    let (control_tx, control_rx) = mpsc::sync_channel::<ControlMessage>(CONTROL_QUEUE_CAPACITY);
+    register_attempt_handles(control, &streams.video, &streams.control, control_tx);
     let control_writer = spawn_control_writer(streams.control, control_rx);
 
-    let mut terminal_error = if control.cancel.load(Ordering::Relaxed) {
-        None
+    let (connected_at, stream_result) = if control.cancel.load(Ordering::Relaxed) {
+        (None, Ok(()))
     } else {
         run_stream_and_decoder(
             &mut streams.video,
@@ -701,6 +848,51 @@ fn run_mirror_session<FFrame, FEvent>(
         )
     };
 
+    cleanup_attempt_handles(control, control_writer);
+    server.stop();
+    let _ = log_forwarder.join();
+
+    if control.cancel.load(Ordering::Relaxed) {
+        return AttemptResult::Cancelled;
+    }
+
+    match stream_result {
+        Ok(()) => AttemptResult::Cancelled,
+        Err(failure) => AttemptResult::Failed {
+            connected_at,
+            failure,
+        },
+    }
+}
+
+fn register_attempt_handles(
+    control: &SessionControl,
+    video: &TcpStream,
+    control_stream: &TcpStream,
+    control_tx: SyncSender<ControlMessage>,
+) {
+    {
+        let mut guard = control
+            .shutdown_sockets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Ok(cloned) = video.try_clone() {
+            guard.push(cloned);
+        }
+        if let Ok(cloned) = control_stream.try_clone() {
+            guard.push(cloned);
+        }
+    }
+    if !control.cancel.load(Ordering::Relaxed) {
+        let mut tx_guard = control
+            .control_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *tx_guard = Some(control_tx);
+    }
+}
+
+fn cleanup_attempt_handles(control: &SessionControl, control_writer: io::Result<JoinHandle<()>>) {
     // Drop control_tx before joining control_writer so the writer exits even if the UI hasn't stopped yet.
     {
         let mut tx_guard = control
@@ -712,24 +904,11 @@ fn run_mirror_session<FFrame, FEvent>(
     if let Ok(handle) = control_writer {
         let _ = handle.join();
     }
-
-    {
-        let mut guard = control
-            .shutdown_sockets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.clear();
-    }
-
-    server.stop();
-    let _ = log_forwarder.join();
-
-    if control.cancel.load(Ordering::Relaxed) {
-        terminal_error = None;
-    }
-    on_event(SessionEvent::Ended {
-        error: terminal_error,
-    });
+    let mut guard = control
+        .shutdown_sockets
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    guard.clear();
 }
 
 fn spawn_control_writer(
@@ -756,7 +935,7 @@ fn run_stream_and_decoder<FFrame, FEvent>(
     latest_frame: Arc<LatestFrame>,
     on_frame: FFrame,
     on_event: &Arc<FEvent>,
-) -> Option<String>
+) -> (Option<Instant>, Result<(), StreamFailure>)
 where
     FFrame: Fn() + Send + 'static,
     FEvent: Fn(SessionEvent) + Send + Sync + 'static,
@@ -765,15 +944,28 @@ where
         Ok(info) => info,
         Err(err) => {
             if cancel.load(Ordering::Relaxed) {
-                return None;
+                return (None, Ok(()));
             }
-            return Some(format!(
-                "Failed to read scrcpy stream handshake: {err}\n{}",
-                server.recent_logs()
-            ));
+            let retryable = !matches!(
+                err,
+                ProtocolError::StreamDisabled
+                    | ProtocolError::DeviceConfigError
+                    | ProtocolError::UnsupportedCodec(_)
+            );
+            return (
+                None,
+                Err(StreamFailure {
+                    message: format!(
+                        "Failed to read scrcpy stream handshake: {err}\n{}",
+                        server.recent_logs()
+                    ),
+                    retryable,
+                }),
+            );
         }
     };
 
+    let connected_at = Some(Instant::now());
     on_event(SessionEvent::Connected {
         device_name: info.device_name,
         width: info.initial_session.width,
@@ -787,26 +979,66 @@ where
             backend_cb(SessionEvent::DecoderBackend(backend));
         }) {
             Ok(handle) => handle,
-            Err(err) => return Some(format!("Failed to start video decoder: {err}")),
+            Err(err) => {
+                return (
+                    connected_at,
+                    Err(StreamFailure {
+                        message: format!("Failed to start video decoder: {err}"),
+                        retryable: false,
+                    }),
+                );
+            }
         };
 
-    let mut merger = ConfigMerger::new();
-    let mut read_error: Option<String> = None;
+    let read_error = pump_video_events(stream, server, cancel, &pkt_tx, on_event);
+    drop(pkt_tx);
 
+    let decoder_error = match decoder_handle.join() {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => Some(StreamFailure {
+            message: format!("Video decoder error: {err}"),
+            retryable: true,
+        }),
+        Err(_) => Some(StreamFailure {
+            message: "Video decoder thread panicked.".to_owned(),
+            retryable: true,
+        }),
+    };
+
+    match read_error.or(decoder_error) {
+        Some(err) => (connected_at, Err(err)),
+        None => (connected_at, Ok(())),
+    }
+}
+
+fn pump_video_events<FEvent>(
+    stream: &mut TcpStream,
+    server: &ServerSession,
+    cancel: &AtomicBool,
+    pkt_tx: &SyncSender<DecoderInput>,
+    on_event: &Arc<FEvent>,
+) -> Option<StreamFailure>
+where
+    FEvent: Fn(SessionEvent) + Send + Sync + 'static,
+{
+    let mut merger = ConfigMerger::new();
     loop {
         if cancel.load(Ordering::Relaxed) {
-            break;
+            return None;
         }
 
         match protocol::read_next_event(stream) {
             Ok(None) => {
-                if !cancel.load(Ordering::Relaxed) {
-                    read_error = Some(format!(
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                return Some(StreamFailure {
+                    message: format!(
                         "Device disconnected or stopped streaming.\n{}",
                         server.recent_logs()
-                    ));
-                }
-                break;
+                    ),
+                    retryable: true,
+                });
             }
             Ok(Some(StreamEvent::SessionChanged(session))) => {
                 merger.clear();
@@ -821,37 +1053,27 @@ where
                     })
                     .is_err()
                 {
-                    break;
+                    return None;
                 }
             }
             Ok(Some(StreamEvent::Packet(packet))) => {
                 if let Some(merged) = merger.merge(packet)
                     && pkt_tx.send(DecoderInput::Packet(merged)).is_err()
                 {
-                    break;
+                    return None;
                 }
             }
             Err(err) => {
-                if !cancel.load(Ordering::Relaxed) {
-                    read_error = Some(format!(
-                        "Video stream error: {err}\n{}",
-                        server.recent_logs()
-                    ));
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
                 }
-                break;
+                return Some(StreamFailure {
+                    message: format!("Video stream error: {err}\n{}", server.recent_logs()),
+                    retryable: true,
+                });
             }
         }
     }
-
-    drop(pkt_tx);
-
-    let decoder_error = match decoder_handle.join() {
-        Ok(Ok(())) => None,
-        Ok(Err(err)) => Some(format!("Video decoder error: {err}")),
-        Err(_) => Some("Video decoder thread panicked.".to_owned()),
-    };
-
-    read_error.or(decoder_error)
 }
 
 fn accept_with_watch(
@@ -986,6 +1208,86 @@ mod tests {
                     "downloaded jar failed checksum verification"
                 );
             }
+        }
+    }
+
+    mod reconnect {
+        use super::*;
+
+        #[test]
+        fn backoff_delay_caps_at_15s_and_stops_after_max_attempts() {
+            let expected = [1, 2, 4, 8, 15];
+            let actual: Vec<u64> = (1..=5)
+                .map(|attempt| backoff_delay(attempt).unwrap().as_secs())
+                .collect();
+            assert_eq!(actual, expected);
+            assert_eq!(backoff_delay(0), None);
+            assert_eq!(backoff_delay(MAX_RECONNECT_ATTEMPTS + 1), None);
+        }
+
+        #[test]
+        fn server_error_is_retryable_rejects_fatal_errors() {
+            assert!(!ServerError::Cancelled.is_retryable());
+            assert!(
+                !ServerError::ServerJarNotFound {
+                    path: PathBuf::from("missing.jar")
+                }
+                .is_retryable()
+            );
+            assert!(
+                !ServerError::ChecksumMismatch {
+                    path: PathBuf::from("bad.jar"),
+                    expected: "abc",
+                    actual: "def".to_owned(),
+                }
+                .is_retryable()
+            );
+        }
+
+        #[test]
+        fn server_error_is_retryable_allows_transient_connection_errors() {
+            assert!(
+                ServerError::AcceptTimeout {
+                    timeout_secs: 15,
+                    logs: String::new(),
+                }
+                .is_retryable()
+            );
+            assert!(
+                ServerError::ExitedEarly {
+                    status: Some(1),
+                    logs: String::new(),
+                }
+                .is_retryable()
+            );
+        }
+
+        #[test]
+        fn should_reset_attempts_only_after_healthy_duration() {
+            assert!(!should_reset_attempts(None));
+            assert!(!should_reset_attempts(Some(Instant::now())));
+            assert!(should_reset_attempts(
+                Instant::now().checked_sub(Duration::from_secs(HEALTHY_SESSION_RESET_SECS))
+            ));
+        }
+
+        #[test]
+        fn wait_or_cancel_wakes_immediately_on_cancel_signal() {
+            let pair = Arc::new((Mutex::new(false), Condvar::new()));
+            let bg = Arc::clone(&pair);
+            let handle = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                let (lock, cv) = &*bg;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            });
+
+            let start = Instant::now();
+            let cancelled = wait_or_cancel(&pair, Duration::from_secs(10));
+            let _ = handle.join();
+
+            assert!(cancelled);
+            assert!(start.elapsed() < Duration::from_secs(1));
         }
     }
 }
