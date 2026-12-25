@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::adb::{AdbClient, AdbError};
+use crate::audio;
 use crate::decoder::{self, DecoderInput, LatestFrame};
 use crate::protocol::{self, ConfigMerger, ControlMessage, KeyAction, ProtocolError, StreamEvent};
 
@@ -203,10 +204,10 @@ pub fn format_socket_name(scid: u32) -> String {
     format!("scrcpy_{:08x}", scid & 0x7fff_ffff)
 }
 
-/// Build the `adb shell` arguments for `scrcpy-server v5.0.1` (video H.264 + control).
+/// Build the `adb shell` arguments for `scrcpy-server v5.0.1` (video H.264, control, optional Opus audio).
 #[must_use]
-pub fn build_server_args(scid: u32) -> Vec<String> {
-    vec![
+pub fn build_server_args(scid: u32, audio_enabled: bool) -> Vec<String> {
+    let mut args = vec![
         format!("CLASSPATH={DEVICE_SERVER_PATH}"),
         "app_process".to_owned(),
         "/".to_owned(),
@@ -214,12 +215,16 @@ pub fn build_server_args(scid: u32) -> Vec<String> {
         SCRCPY_VERSION.to_owned(),
         format!("scid={:08x}", scid & 0x7fff_ffff),
         "log_level=debug".to_owned(),
-        "audio=false".to_owned(),
+        format!("audio={audio_enabled}"),
         "control=true".to_owned(),
         "video_codec=h264".to_owned(),
         "max_size=1280".to_owned(),
         "max_fps=30".to_owned(),
-    ]
+    ];
+    if audio_enabled {
+        args.push("audio_codec=opus".to_owned());
+    }
+    args
 }
 
 struct ReverseTunnel {
@@ -296,10 +301,12 @@ fn format_recent_logs(recent: &Mutex<VecDeque<String>>) -> String {
     guard.iter().cloned().collect::<Vec<_>>().join("\n")
 }
 
-/// Connected TCP sockets accepted from `scrcpy-server` (video first, then control).
+/// Connected TCP sockets accepted from `scrcpy-server` (video, optional audio, then control).
 pub struct ServerStreams {
     /// Video stream socket carrying handshake + encoded H.264 frames.
     pub video: TcpStream,
+    /// Optional audio stream socket carrying codec ID + Opus frames.
+    pub audio: Option<TcpStream>,
     /// Control stream socket receiving client input/navigation commands.
     pub control: TcpStream,
 }
@@ -317,7 +324,7 @@ pub struct ServerSession {
 
 impl ServerSession {
     /// Verify and push the server jar, open a local TCP listener, set up `adb reverse`,
-    /// launch `app_process`, and accept the device's video and control socket connections.
+    /// launch `app_process`, and accept the device's video, optional audio, and control connections.
     ///
     /// Returns the running session handle paired with the connected [`ServerStreams`].
     ///
@@ -325,11 +332,12 @@ impl ServerSession {
     /// - Returns [`ServerError::ServerJarNotFound`] or [`ServerError::ChecksumMismatch`] if the jar check fails.
     /// - Returns [`ServerError::Adb`] or [`ServerError::Io`] on setup or thread-spawn failure.
     /// - Returns [`ServerError::Cancelled`], [`ServerError::ExitedEarly`], or
-    ///   [`ServerError::AcceptTimeout`] if accepting either connection fails.
+    ///   [`ServerError::AcceptTimeout`] if accepting any connection fails.
     pub fn start(
         adb: &AdbClient,
         serial: &str,
         server_path: &Path,
+        audio_enabled: bool,
         cancel: &AtomicBool,
         log_tx: Option<Sender<String>>,
     ) -> Result<(Self, ServerStreams), ServerError> {
@@ -346,7 +354,7 @@ impl ServerSession {
         let mut tunnel =
             ReverseTunnel::open(adb.clone(), serial.to_owned(), socket_name, local_port)?;
 
-        let args = build_server_args(scid);
+        let args = build_server_args(scid, audio_enabled);
         let mut child = adb.spawn_shell(serial, &args)?;
 
         let recent_logs = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RECENT_LOGS)));
@@ -380,14 +388,25 @@ impl ServerSession {
             return Err(err.into());
         }
 
-        // DesktopConnection.open connects video first, then control (when audio=false).
-        let mut accept_pair = || -> Result<(TcpStream, TcpStream), ServerError> {
-            let video = accept_with_watch(&listener, &mut child, cancel, &recent_logs)?;
-            let control = accept_with_watch(&listener, &mut child, cancel, &recent_logs)?;
-            Ok((video, control))
-        };
-        let (video, control) = match accept_pair() {
-            Ok(pair) => pair,
+        // DesktopConnection.open connects video, then audio (when enabled), then control.
+        let mut accept_all =
+            || -> Result<(TcpStream, Option<TcpStream>, TcpStream), ServerError> {
+                let video = accept_with_watch(&listener, &mut child, cancel, &recent_logs)?;
+                let audio = if audio_enabled {
+                    Some(accept_with_watch(
+                        &listener,
+                        &mut child,
+                        cancel,
+                        &recent_logs,
+                    )?)
+                } else {
+                    None
+                };
+                let control = accept_with_watch(&listener, &mut child, cancel, &recent_logs)?;
+                Ok((video, audio, control))
+            };
+        let (video, audio, control) = match accept_all() {
+            Ok(tuple) => tuple,
             Err(err) => {
                 stop_child(&mut child);
                 for handle in log_threads {
@@ -402,11 +421,14 @@ impl ServerSession {
         // the `adb reverse` mapping is no longer needed.
         let _ = tunnel.remove();
 
-        for s in [&video, &control] {
+        for s in [&video, &control].into_iter().chain(audio.as_ref()) {
             s.set_nonblocking(false)?;
             s.set_nodelay(true)?;
         }
-        let shutdown_handles = vec![video.try_clone()?, control.try_clone()?];
+        let mut shutdown_handles = vec![video.try_clone()?, control.try_clone()?];
+        if let Some(ref audio_stream) = audio {
+            shutdown_handles.push(audio_stream.try_clone()?);
+        }
 
         Ok((
             Self {
@@ -417,7 +439,11 @@ impl ServerSession {
                 recent_logs,
                 stopped: false,
             },
-            ServerStreams { video, control },
+            ServerStreams {
+                video,
+                audio,
+                control,
+            },
         ))
     }
 
@@ -480,6 +506,8 @@ pub enum SessionEvent {
     },
     /// Active H.264 decoder backend (e.g. `"videotoolbox"`, `"d3d11va"`, `"vaapi"`, `"software"`).
     DecoderBackend(&'static str),
+    /// Device or host audio forwarding was unavailable (video mirroring continues normally).
+    AudioUnavailable(String),
     /// Transient disconnect or startup failure; session is waiting before reconnecting.
     Reconnecting {
         /// 1-based reconnect attempt number about to be tried.
@@ -504,6 +532,7 @@ struct SessionTarget {
     adb: AdbClient,
     serial: String,
     server_path: PathBuf,
+    audio_enabled: bool,
 }
 
 struct SessionControl {
@@ -530,6 +559,7 @@ impl MirrorSession {
         adb: AdbClient,
         serial: String,
         server_path: PathBuf,
+        audio_enabled: bool,
         latest_frame: Arc<LatestFrame>,
         on_frame: FFrame,
         on_event: FEvent,
@@ -542,6 +572,7 @@ impl MirrorSession {
             adb,
             serial,
             server_path,
+            audio_enabled,
         };
         let control = SessionControl {
             cancel: Arc::new(AtomicBool::new(false)),
@@ -812,6 +843,7 @@ where
         &target.adb,
         &target.serial,
         &target.server_path,
+        target.audio_enabled,
         &control.cancel,
         Some(log_tx),
     ) {
@@ -832,8 +864,29 @@ where
     };
 
     let (control_tx, control_rx) = mpsc::sync_channel::<ControlMessage>(CONTROL_QUEUE_CAPACITY);
-    register_attempt_handles(control, &streams.video, &streams.control, control_tx);
+    register_attempt_handles(
+        control,
+        &streams.video,
+        streams.audio.as_ref(),
+        &streams.control,
+        control_tx,
+    );
     let control_writer = spawn_control_writer(streams.control, control_rx);
+
+    let audio_thread = streams.audio.and_then(|audio_stream| {
+        let audio_cb = Arc::clone(on_event);
+        match audio::spawn_audio_thread(audio_stream, Arc::clone(&control.cancel), move |msg| {
+            audio_cb(SessionEvent::AudioUnavailable(msg));
+        }) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                on_event(SessionEvent::AudioUnavailable(format!(
+                    "Failed to start audio playback: {err}"
+                )));
+                None
+            }
+        }
+    });
 
     let (connected_at, stream_result) = if control.cancel.load(Ordering::Relaxed) {
         (None, Ok(()))
@@ -848,7 +901,7 @@ where
         )
     };
 
-    cleanup_attempt_handles(control, control_writer);
+    cleanup_attempt_handles(control, control_writer, audio_thread);
     server.stop();
     let _ = log_forwarder.join();
 
@@ -868,6 +921,7 @@ where
 fn register_attempt_handles(
     control: &SessionControl,
     video: &TcpStream,
+    audio: Option<&TcpStream>,
     control_stream: &TcpStream,
     control_tx: SyncSender<ControlMessage>,
 ) {
@@ -876,11 +930,10 @@ fn register_attempt_handles(
             .shutdown_sockets
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Ok(cloned) = video.try_clone() {
-            guard.push(cloned);
-        }
-        if let Ok(cloned) = control_stream.try_clone() {
-            guard.push(cloned);
+        for stream in [video, control_stream].into_iter().chain(audio) {
+            if let Ok(cloned) = stream.try_clone() {
+                guard.push(cloned);
+            }
         }
     }
     if !control.cancel.load(Ordering::Relaxed) {
@@ -892,7 +945,11 @@ fn register_attempt_handles(
     }
 }
 
-fn cleanup_attempt_handles(control: &SessionControl, control_writer: io::Result<JoinHandle<()>>) {
+fn cleanup_attempt_handles(
+    control: &SessionControl,
+    control_writer: io::Result<JoinHandle<()>>,
+    audio_thread: Option<JoinHandle<()>>,
+) {
     // Drop control_tx before joining control_writer so the writer exits even if the UI hasn't stopped yet.
     {
         let mut tx_guard = control
@@ -901,14 +958,21 @@ fn cleanup_attempt_handles(control: &SessionControl, control_writer: io::Result<
             .unwrap_or_else(PoisonError::into_inner);
         *tx_guard = None;
     }
+    {
+        let mut guard = control
+            .shutdown_sockets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for stream in guard.drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
     if let Ok(handle) = control_writer {
         let _ = handle.join();
     }
-    let mut guard = control
-        .shutdown_sockets
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    guard.clear();
+    if let Some(handle) = audio_thread {
+        let _ = handle.join();
+    }
 }
 
 fn spawn_control_writer(
@@ -1140,8 +1204,8 @@ mod tests {
         use super::*;
 
         #[test]
-        fn matches_v5_0_1_video_only_options() {
-            let args = build_server_args(0x0123_abcd);
+        fn matches_v5_0_1_video_and_control_when_audio_disabled() {
+            let args = build_server_args(0x0123_abcd, false);
             assert_eq!(
                 args,
                 vec![
@@ -1159,6 +1223,13 @@ mod tests {
                     "max_fps=30",
                 ]
             );
+        }
+
+        #[test]
+        fn enables_opus_when_audio_enabled() {
+            let args = build_server_args(0x0123_abcd, true);
+            assert!(args.contains(&"audio=true".to_owned()));
+            assert!(args.contains(&"audio_codec=opus".to_owned()));
         }
     }
 

@@ -72,6 +72,8 @@ pub const CODEC_ID_DISABLED: u32 = 0;
 pub const CODEC_ID_CONFIG_ERROR: u32 = 1;
 /// Big-endian ASCII `"h264"` codec ID.
 pub const CODEC_ID_H264: u32 = 0x6832_3634;
+/// Big-endian ASCII `"opus"` codec ID.
+pub const CODEC_ID_OPUS: u32 = 0x6f70_7573;
 
 /// MSB mask of header byte 0 marking a 12-byte session metadata header.
 pub const PACKET_FLAG_SESSION_BYTE: u8 = 0x80;
@@ -107,6 +109,10 @@ pub enum ProtocolError {
     /// First header after the codec ID was a media packet rather than a session header.
     #[error("Expected initial session header, got a media packet header")]
     MissingInitialSession,
+
+    /// An audio stream unexpectedly contained a video session header.
+    #[error("Unexpected session header on audio stream")]
+    UnexpectedSessionHeader,
 
     /// Session metadata reported a zero width or height.
     #[error("Invalid video session dimensions: {width}x{height}")]
@@ -259,6 +265,19 @@ pub fn parse_packet_header(buf: &[u8; PACKET_HEADER_LEN]) -> Result<PacketHeader
     }))
 }
 
+fn read_codec_id<R: Read>(reader: &mut R, expected: u32) -> Result<u32, ProtocolError> {
+    let mut codec_buf = [0u8; 4];
+    reader.read_exact(&mut codec_buf)?;
+    let codec_id = u32::from_be_bytes(codec_buf);
+
+    match codec_id {
+        CODEC_ID_DISABLED => Err(ProtocolError::StreamDisabled),
+        CODEC_ID_CONFIG_ERROR => Err(ProtocolError::DeviceConfigError),
+        id if id == expected => Ok(id),
+        other => Err(ProtocolError::UnsupportedCodec(other)),
+    }
+}
+
 /// Read the initial `scrcpy v5.0.1` reverse-mode video stream handshake:
 /// 64-byte device name, 4-byte codec ID, and 12-byte initial session header.
 ///
@@ -273,16 +292,7 @@ pub fn read_handshake<R: Read>(reader: &mut R) -> Result<StreamInfo, ProtocolErr
     reader.read_exact(&mut name_buf)?;
     let device_name = parse_device_name(&name_buf);
 
-    let mut codec_buf = [0u8; 4];
-    reader.read_exact(&mut codec_buf)?;
-    let codec_id = u32::from_be_bytes(codec_buf);
-
-    match codec_id {
-        CODEC_ID_DISABLED => return Err(ProtocolError::StreamDisabled),
-        CODEC_ID_CONFIG_ERROR => return Err(ProtocolError::DeviceConfigError),
-        CODEC_ID_H264 => {}
-        other => return Err(ProtocolError::UnsupportedCodec(other)),
-    }
+    let codec_id = read_codec_id(reader, CODEC_ID_H264)?;
 
     let mut header_buf = [0u8; PACKET_HEADER_LEN];
     reader.read_exact(&mut header_buf)?;
@@ -296,6 +306,44 @@ pub fn read_handshake<R: Read>(reader: &mut R) -> Result<StreamInfo, ProtocolErr
         codec_id,
         initial_session,
     })
+}
+
+/// Read the initial `scrcpy v5.0.1` audio stream handshake (4-byte big-endian codec ID).
+/// Audio streams do not include the 64-byte device name or an initial session header.
+///
+/// # Errors
+/// - Returns [`ProtocolError::Io`] on read failure or unexpected EOF.
+/// - Returns [`ProtocolError::StreamDisabled`], [`ProtocolError::DeviceConfigError`], or
+///   [`ProtocolError::UnsupportedCodec`] when the codec ID is not [`CODEC_ID_OPUS`].
+pub fn read_audio_handshake<R: Read>(reader: &mut R) -> Result<u32, ProtocolError> {
+    read_codec_id(reader, CODEC_ID_OPUS)
+}
+
+/// Read the next media packet from an audio stream.
+/// Returns `Ok(None)` on clean EOF at a packet boundary.
+///
+/// # Errors
+/// - Returns [`ProtocolError::TruncatedHeader`] on EOF inside a 12-byte header.
+/// - Returns [`ProtocolError::UnexpectedSessionHeader`] if a session header appears on the audio stream.
+/// - Returns [`ProtocolError::Io`] on stream read error or truncated payload.
+pub fn read_audio_packet<R: Read>(reader: &mut R) -> Result<Option<MediaPacket>, ProtocolError> {
+    let Some(header_buf) = read_header_or_eof(reader)? else {
+        return Ok(None);
+    };
+
+    match parse_packet_header(&header_buf)? {
+        PacketHeader::Session(_) => Err(ProtocolError::UnexpectedSessionHeader),
+        PacketHeader::Media(meta) => {
+            let mut data = vec![0u8; meta.size as usize];
+            reader.read_exact(&mut data)?;
+            Ok(Some(MediaPacket {
+                pts_us: meta.pts_us,
+                is_config: meta.is_config,
+                is_key_frame: meta.is_key_frame,
+                data,
+            }))
+        }
+    }
 }
 
 fn read_header_or_eof<R: Read>(
@@ -958,6 +1006,63 @@ mod tests {
             let mut buf = Vec::new();
             ControlMessage::RotateDevice.encode(&mut buf);
             assert_eq!(buf, vec![CONTROL_MSG_ROTATE_DEVICE]);
+        }
+    }
+
+    mod audio_stream {
+        use super::*;
+
+        #[test]
+        fn read_audio_handshake_accepts_opus_codec_id() {
+            let bytes = CODEC_ID_OPUS.to_be_bytes();
+            let mut cursor = Cursor::new(bytes);
+            assert_eq!(read_audio_handshake(&mut cursor).unwrap(), CODEC_ID_OPUS);
+        }
+
+        #[test]
+        fn read_audio_handshake_rejects_disabled_codec_id() {
+            let bytes = CODEC_ID_DISABLED.to_be_bytes();
+            let mut cursor = Cursor::new(bytes);
+            assert!(matches!(
+                read_audio_handshake(&mut cursor).unwrap_err(),
+                ProtocolError::StreamDisabled
+            ));
+        }
+
+        #[test]
+        fn read_audio_packet_reads_config_data_and_clean_eof() {
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&PACKET_FLAG_CONFIG.to_be_bytes());
+            wire.extend_from_slice(&4u32.to_be_bytes());
+            wire.extend_from_slice(b"Opus");
+            wire.extend_from_slice(&1234u64.to_be_bytes());
+            wire.extend_from_slice(&2u32.to_be_bytes());
+            wire.extend_from_slice(&[0xaa, 0xbb]);
+
+            let mut cursor = Cursor::new(wire);
+            let cfg = read_audio_packet(&mut cursor).unwrap().unwrap();
+            assert!(cfg.is_config);
+            assert_eq!(cfg.data, b"Opus");
+
+            let pkt = read_audio_packet(&mut cursor).unwrap().unwrap();
+            assert_eq!(
+                (pkt.is_config, pkt.pts_us, pkt.data),
+                (false, Some(1234), vec![0xaa, 0xbb])
+            );
+            assert_eq!(read_audio_packet(&mut cursor).unwrap(), None);
+        }
+
+        #[test]
+        fn read_audio_packet_rejects_session_header() {
+            let mut hdr = [0u8; PACKET_HEADER_LEN];
+            hdr[0] = PACKET_FLAG_SESSION_BYTE;
+            hdr[4..8].copy_from_slice(&720u32.to_be_bytes());
+            hdr[8..12].copy_from_slice(&1280u32.to_be_bytes());
+            let mut cursor = Cursor::new(hdr);
+            assert!(matches!(
+                read_audio_packet(&mut cursor).unwrap_err(),
+                ProtocolError::UnexpectedSessionHeader
+            ));
         }
     }
 }

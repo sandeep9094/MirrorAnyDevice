@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["audio"]
+audio = ["dep:cpal"]
+
 [dependencies]
+cpal = { workspace = true, optional = true }
 ffmpeg-next.workspace = true
 sha2.workspace = true
 thiserror.workspace = true

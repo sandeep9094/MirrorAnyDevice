@@ -8,9 +8,10 @@ edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+cpal = "0.16"
 eframe = "0.38.1"
 egui = "0.38.1"
-ffmpeg-next = { version = "9.1.0", default-features = false, features = ["codec", "format", "software-scaling"] }
+ffmpeg-next = { version = "9.1.0", default-features = false, features = ["codec", "format", "software-resampling", "software-scaling"] }
 sha2 = "0.11.3"
 thiserror = "2.0.24"
 

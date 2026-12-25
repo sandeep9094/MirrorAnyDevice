@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use mirror_core::adb::{AdbClient, Device, DeviceStatus};
+use mirror_core::audio;
 use mirror_core::decoder::LatestFrame;
 use mirror_core::protocol::{
     BUTTON_PRIMARY, ControlMessage, KeyAction, POINTER_ID_GENERIC_FINGER, TouchAction, keycode,
@@ -63,7 +64,7 @@ struct MirrorApp {
     video_texture: Option<egui::TextureHandle>,
     error_message: Option<String>,
     last_log: Option<String>,
-    decoder_backend: Option<&'static str>,
+    audio_enabled: bool,
     pointer_down: bool,
 }
 
@@ -80,7 +81,7 @@ impl MirrorApp {
             video_texture: None,
             error_message: None,
             last_log: None,
-            decoder_backend: None,
+            audio_enabled: false,
             pointer_down: false,
         };
         app.refresh_devices();
@@ -195,7 +196,6 @@ impl MirrorApp {
 
         self.error_message = None;
         self.last_log = None;
-        self.decoder_backend = None;
         self.pointer_down = false;
         self.latest_frame.clear();
         self.video_texture = None;
@@ -206,11 +206,13 @@ impl MirrorApp {
         let event_ctx = ctx.clone();
         let latest_frame = Arc::clone(&self.latest_frame);
         let server_path = default_server_path();
+        let audio_enabled = self.audio_enabled && audio::AUDIO_COMPILED_IN;
 
         match MirrorSession::start(
             adb,
             device.serial,
             server_path,
+            audio_enabled,
             latest_frame,
             move || {
                 frame_ctx.request_repaint();
@@ -274,9 +276,7 @@ impl MirrorApp {
                             *cur_h = height;
                         }
                     }
-                    SessionEvent::DecoderBackend(backend) => {
-                        self.decoder_backend = Some(backend);
-                    }
+                    SessionEvent::DecoderBackend(_) | SessionEvent::AudioUnavailable(_) => {}
                     SessionEvent::Reconnecting {
                         attempt,
                         max_attempts,
@@ -290,7 +290,6 @@ impl MirrorApp {
                         };
                         self.video_texture = None;
                         self.latest_frame.clear();
-                        self.decoder_backend = None;
                         self.pointer_down = false;
                         pending_refresh = Some(false);
                     }
@@ -303,7 +302,6 @@ impl MirrorApp {
                             self.error_message = Some(friendly_error_message(&err).to_owned());
                         }
                         self.stream_state = StreamState::Idle;
-                        self.decoder_backend = None;
                         if had_error {
                             pending_refresh = Some(false);
                         }
@@ -325,7 +323,6 @@ impl MirrorApp {
             self.latest_frame.clear();
             self.video_texture = None;
             self.last_log = None;
-            self.decoder_backend = None;
             self.pointer_down = false;
         }
     }
@@ -415,7 +412,7 @@ impl MirrorApp {
         let is_idle = self.stream_state == StreamState::Idle;
         let can_start = is_idle && self.selected_device().is_some_and(Device::is_ready);
 
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             if ui
                 .add_enabled(is_idle, egui::Button::new("Refresh"))
                 .clicked()
@@ -467,6 +464,21 @@ impl MirrorApp {
                         });
                 });
             }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(is_idle && audio::AUDIO_COMPILED_IN, |ui| {
+                    let tip = if !audio::AUDIO_COMPILED_IN {
+                        "Audio support was disabled when building the app."
+                    } else if is_idle {
+                        "Forward device audio to desktop (mutes phone speaker while mirroring)"
+                    } else {
+                        "Disconnect to change audio forwarding"
+                    };
+                    ui.checkbox(&mut self.audio_enabled, "Audio")
+                        .on_disabled_hover_text(tip)
+                        .on_hover_text(tip);
+                });
+            });
         });
 
         if let StreamState::Connected {
@@ -475,12 +487,7 @@ impl MirrorApp {
             height,
         } = &self.stream_state
         {
-            match self.decoder_backend {
-                Some(backend) => ui.small(format!(
-                    "{device_name} · {width}×{height} · H.264 ({backend})"
-                )),
-                None => ui.small(format!("{device_name} · {width}×{height} · H.264")),
-            };
+            ui.small(format!("{device_name} · {width}×{height} · H.264"));
         } else if let StreamState::Reconnecting {
             attempt,
             max_attempts,
@@ -1036,7 +1043,7 @@ mod tests {
                 video_texture: None,
                 error_message: None,
                 last_log: Some("server started".to_owned()),
-                decoder_backend: Some("videotoolbox"),
+                audio_enabled: false,
                 pointer_down: true,
             };
 
@@ -1046,7 +1053,6 @@ mod tests {
             assert_eq!(app.stream_state, StreamState::Idle);
             assert!(app.event_rx.is_none());
             assert!(app.last_log.is_none());
-            assert!(app.decoder_backend.is_none());
             assert!(app.video_texture.is_none());
             assert!(!app.pointer_down);
             assert_eq!(app.latest_frame.take(), None);
@@ -1070,7 +1076,7 @@ mod tests {
                 video_texture: None,
                 error_message: Some("stale error".to_owned()),
                 last_log: None,
-                decoder_backend: Some("videotoolbox"),
+                audio_enabled: false,
                 pointer_down: true,
             };
 
@@ -1096,7 +1102,6 @@ mod tests {
                     .contains("Reconnecting (Attempt 1/5)")
             );
             assert!(!app.placeholder_message().contains("USB dropped"));
-            assert!(app.decoder_backend.is_none());
             assert!(!app.pointer_down);
 
             tx.send(SessionEvent::Connected {
@@ -1147,7 +1152,7 @@ mod tests {
                 video_texture: None,
                 error_message: None,
                 last_log: None,
-                decoder_backend: None,
+                audio_enabled: false,
                 pointer_down: false,
             };
 
