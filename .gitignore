@@ -25,3 +25,5 @@ Thumbs.db
 *~
 
 # Note: Cargo.lock is intentionally committed for reproducible app builds.
+/2026-12-25_DRIFT_REPORT.md
+/goldfish_review_report.md

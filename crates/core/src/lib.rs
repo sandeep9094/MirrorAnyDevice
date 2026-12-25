@@ -2,9 +2,9 @@
 //!
 //! Provides UI-independent modules for:
 //! - [`adb`]: locating `adb`, inspecting devices, and managing tunnels/commands.
-//! - [`server`]: verifying and pushing `scrcpy-server`, launching `app_process`, and running sessions.
-//! - [`protocol`]: parsing the `scrcpy v5.0.1` wire framing and merging H.264 config packets.
-//! - [`decoder`]: software-decoding H.264 frames into RGBA via `ffmpeg-next`.
+//! - [`server`]: verifying and pushing `scrcpy-server`, launching `app_process`, and running video/control sessions.
+//! - [`protocol`]: parsing `scrcpy v5.0.1` video framing and encoding client-to-device control messages.
+//! - [`decoder`]: hardware-accelerated and software H.264 decoding into RGBA via `ffmpeg-next`.
 
 #![deny(missing_docs)]
 

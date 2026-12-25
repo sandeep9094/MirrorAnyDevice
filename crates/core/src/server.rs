@@ -4,12 +4,12 @@
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,7 +19,7 @@ use thiserror::Error;
 
 use crate::adb::{AdbClient, AdbError};
 use crate::decoder::{self, DecoderInput, LatestFrame};
-use crate::protocol::{self, ConfigMerger, StreamEvent};
+use crate::protocol::{self, ConfigMerger, ControlMessage, KeyAction, StreamEvent};
 
 /// Version string passed as the first argument to `com.genymobile.scrcpy.Server`.
 pub const SCRCPY_VERSION: &str = "5.0.1";
@@ -36,6 +36,7 @@ const ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const STOP_GRACE_PERIOD: Duration = Duration::from_secs(1);
 const DECODER_QUEUE_CAPACITY: usize = 16;
+const CONTROL_QUEUE_CAPACITY: usize = 64;
 
 static SCID_COUNTER: AtomicU32 = AtomicU32::new(1);
 
@@ -185,7 +186,7 @@ pub fn format_socket_name(scid: u32) -> String {
     format!("scrcpy_{:08x}", scid & 0x7fff_ffff)
 }
 
-/// Build the `adb shell` arguments for `scrcpy-server v5.0.1` (Phase 1: video-only H.264).
+/// Build the `adb shell` arguments for `scrcpy-server v5.0.1` (video H.264 + control).
 #[must_use]
 pub fn build_server_args(scid: u32) -> Vec<String> {
     vec![
@@ -197,7 +198,7 @@ pub fn build_server_args(scid: u32) -> Vec<String> {
         format!("scid={:08x}", scid & 0x7fff_ffff),
         "log_level=debug".to_owned(),
         "audio=false".to_owned(),
-        "control=false".to_owned(),
+        "control=true".to_owned(),
         "video_codec=h264".to_owned(),
         "max_size=1280".to_owned(),
         "max_fps=30".to_owned(),
@@ -278,12 +279,20 @@ fn format_recent_logs(recent: &Mutex<VecDeque<String>>) -> String {
     guard.iter().cloned().collect::<Vec<_>>().join("\n")
 }
 
+/// Connected TCP sockets accepted from `scrcpy-server` (video first, then control).
+pub struct ServerStreams {
+    /// Video stream socket carrying handshake + encoded H.264 frames.
+    pub video: TcpStream,
+    /// Control stream socket receiving client input/navigation commands.
+    pub control: TcpStream,
+}
+
 /// Manages a running `scrcpy-server v5.0.1` process, its log capture threads,
 /// and cleanup of the `adb reverse` tunnel and process on stop/drop.
 pub struct ServerSession {
     child: Option<Child>,
     tunnel: ReverseTunnel,
-    shutdown_handle: Option<TcpStream>,
+    shutdown_handles: Vec<TcpStream>,
     log_threads: Vec<JoinHandle<()>>,
     recent_logs: Arc<Mutex<VecDeque<String>>>,
     stopped: bool,
@@ -291,22 +300,22 @@ pub struct ServerSession {
 
 impl ServerSession {
     /// Verify and push the server jar, open a local TCP listener, set up `adb reverse`,
-    /// launch `app_process`, and accept the device's video socket connection.
+    /// launch `app_process`, and accept the device's video and control socket connections.
     ///
-    /// Returns the running session handle paired with the connected video [`TcpStream`].
+    /// Returns the running session handle paired with the connected [`ServerStreams`].
     ///
     /// # Errors
     /// - Returns [`ServerError::ServerJarNotFound`] or [`ServerError::ChecksumMismatch`] if the jar check fails.
     /// - Returns [`ServerError::Adb`] or [`ServerError::Io`] on setup or thread-spawn failure.
     /// - Returns [`ServerError::Cancelled`], [`ServerError::ExitedEarly`], or
-    ///   [`ServerError::AcceptTimeout`] if accepting the connection fails.
+    ///   [`ServerError::AcceptTimeout`] if accepting either connection fails.
     pub fn start(
         adb: &AdbClient,
         serial: &str,
         server_path: &Path,
         cancel: &AtomicBool,
         log_tx: Option<Sender<String>>,
-    ) -> Result<(Self, TcpStream), ServerError> {
+    ) -> Result<(Self, ServerStreams), ServerError> {
         verify_server_sha256(server_path)?;
         adb.push(serial, server_path, DEVICE_SERVER_PATH)?;
 
@@ -354,8 +363,14 @@ impl ServerSession {
             return Err(err.into());
         }
 
-        let stream = match accept_with_watch(&listener, &mut child, cancel, &recent_logs) {
-            Ok(stream) => stream,
+        // DesktopConnection.open connects video first, then control (when audio=false).
+        let mut accept_pair = || -> Result<(TcpStream, TcpStream), ServerError> {
+            let video = accept_with_watch(&listener, &mut child, cancel, &recent_logs)?;
+            let control = accept_with_watch(&listener, &mut child, cancel, &recent_logs)?;
+            Ok((video, control))
+        };
+        let (video, control) = match accept_pair() {
+            Ok(pair) => pair,
             Err(err) => {
                 stop_child(&mut child);
                 for handle in log_threads {
@@ -370,20 +385,22 @@ impl ServerSession {
         // the `adb reverse` mapping is no longer needed.
         let _ = tunnel.remove();
 
-        stream.set_nonblocking(false)?;
-        stream.set_nodelay(true)?;
-        let shutdown_handle = stream.try_clone()?;
+        for s in [&video, &control] {
+            s.set_nonblocking(false)?;
+            s.set_nodelay(true)?;
+        }
+        let shutdown_handles = vec![video.try_clone()?, control.try_clone()?];
 
         Ok((
             Self {
                 child: Some(child),
                 tunnel,
-                shutdown_handle: Some(shutdown_handle),
+                shutdown_handles,
                 log_threads,
                 recent_logs,
                 stopped: false,
             },
-            stream,
+            ServerStreams { video, control },
         ))
     }
 
@@ -393,7 +410,7 @@ impl ServerSession {
         format_recent_logs(&self.recent_logs)
     }
 
-    /// Close the video socket, stop and reap `app_process`, join log threads,
+    /// Close sockets, stop and reap `app_process`, join log threads,
     /// and ensure any remaining `adb reverse` entry is removed. Safe to call repeatedly.
     pub fn stop(&mut self) {
         if self.stopped {
@@ -401,7 +418,7 @@ impl ServerSession {
         }
         self.stopped = true;
 
-        if let Some(handle) = self.shutdown_handle.take() {
+        for handle in self.shutdown_handles.drain(..) {
             let _ = handle.shutdown(Shutdown::Both);
         }
 
@@ -444,6 +461,8 @@ pub enum SessionEvent {
         /// Updated video height in pixels.
         height: u32,
     },
+    /// Active H.264 decoder backend (e.g. `"videotoolbox"`, `"d3d11va"`, `"vaapi"`, `"software"`).
+    DecoderBackend(&'static str),
     /// A stdout/stderr log line from `scrcpy-server`.
     Log(String),
     /// Session ended cleanly (`error: None`) or due to a failure.
@@ -461,11 +480,12 @@ struct SessionTarget {
 
 struct SessionControl {
     cancel: Arc<AtomicBool>,
-    shutdown_socket: Arc<Mutex<Option<TcpStream>>>,
+    shutdown_sockets: Arc<Mutex<Vec<TcpStream>>>,
+    control_tx: Arc<Mutex<Option<SyncSender<ControlMessage>>>>,
 }
 
-/// High-level Phase 1 mirroring session owning the server process, stream demuxer,
-/// H.264 decoder thread, and clean shutdown on stop or drop.
+/// High-level mirroring session owning the server process, stream demuxer,
+/// H.264 decoder thread, control writer thread, and clean shutdown on stop or drop.
 pub struct MirrorSession {
     control: SessionControl,
     worker: Option<JoinHandle<()>>,
@@ -473,7 +493,7 @@ pub struct MirrorSession {
 
 impl MirrorSession {
     /// Spawn a background session that starts `scrcpy-server`, demuxes the video stream,
-    /// decodes H.264 frames into `latest_frame`, and reports lifecycle events.
+    /// forwards control messages, decodes H.264 frames into `latest_frame`, and reports lifecycle events.
     ///
     /// # Errors
     /// Returns [`ServerError::Io`] if spawning the session worker thread fails.
@@ -494,20 +514,30 @@ impl MirrorSession {
             serial,
             server_path,
         };
+        let (control_tx, control_rx) = mpsc::sync_channel::<ControlMessage>(CONTROL_QUEUE_CAPACITY);
         let control = SessionControl {
             cancel: Arc::new(AtomicBool::new(false)),
-            shutdown_socket: Arc::new(Mutex::new(None)),
+            shutdown_sockets: Arc::new(Mutex::new(Vec::new())),
+            control_tx: Arc::new(Mutex::new(Some(control_tx))),
         };
         let worker_control = SessionControl {
             cancel: Arc::clone(&control.cancel),
-            shutdown_socket: Arc::clone(&control.shutdown_socket),
+            shutdown_sockets: Arc::clone(&control.shutdown_sockets),
+            control_tx: Arc::clone(&control.control_tx),
         };
         let on_event = Arc::new(on_event);
 
         let worker = thread::Builder::new()
             .name("mirror-session".to_owned())
             .spawn(move || {
-                run_mirror_session(&target, &worker_control, latest_frame, on_frame, &on_event);
+                run_mirror_session(
+                    &target,
+                    &worker_control,
+                    control_rx,
+                    latest_frame,
+                    on_frame,
+                    &on_event,
+                );
             })?;
 
         Ok(Self {
@@ -516,22 +546,60 @@ impl MirrorSession {
         })
     }
 
+    /// Queue a control message for the device without blocking the UI thread.
+    /// Returns `false` if the session has ended or the control queue is full.
+    #[must_use]
+    pub fn send_control(&self, msg: ControlMessage) -> bool {
+        let guard = self
+            .control
+            .control_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.as_ref().is_some_and(|tx| tx.try_send(msg).is_ok())
+    }
+
+    /// Queue an Android key press (`Down` followed by `Up`) for `keycode`.
+    #[must_use]
+    pub fn press_key(&self, keycode: u32) -> bool {
+        let down = self.send_control(ControlMessage::InjectKeycode {
+            action: KeyAction::Down,
+            keycode,
+            repeat: 0,
+            meta_state: 0,
+        });
+        let up = self.send_control(ControlMessage::InjectKeycode {
+            action: KeyAction::Up,
+            keycode,
+            repeat: 0,
+            meta_state: 0,
+        });
+        down && up
+    }
+
     /// Signal the session to stop without blocking the caller (useful from the UI thread).
     /// Follow up with [`Self::stop`] once [`SessionEvent::Ended`] arrives or during app shutdown.
     pub fn request_stop(&self) {
         self.control.cancel.store(true, Ordering::Relaxed);
+        {
+            let mut tx_guard = self
+                .control
+                .control_tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *tx_guard = None;
+        }
         let guard = self
             .control
-            .shutdown_socket
+            .shutdown_sockets
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(stream) = guard.as_ref() {
+        for stream in guard.iter() {
             let _ = stream.shutdown(Shutdown::Both);
         }
     }
 
     /// Stop the session and wait for the server process, tunnel cleanup, demuxer,
-    /// and decoder threads to finish completely. Safe to call repeatedly.
+    /// control writer, and decoder threads to finish completely. Safe to call repeatedly.
     pub fn stop(&mut self) {
         self.request_stop();
         if let Some(handle) = self.worker.take() {
@@ -539,10 +607,10 @@ impl MirrorSession {
         }
         let mut guard = self
             .control
-            .shutdown_socket
+            .shutdown_sockets
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *guard = None;
+        guard.clear();
     }
 }
 
@@ -555,6 +623,7 @@ impl Drop for MirrorSession {
 fn run_mirror_session<FFrame, FEvent>(
     target: &SessionTarget,
     control: &SessionControl,
+    control_rx: mpsc::Receiver<ControlMessage>,
     latest_frame: Arc<LatestFrame>,
     on_frame: FFrame,
     on_event: &Arc<FEvent>,
@@ -582,7 +651,7 @@ fn run_mirror_session<FFrame, FEvent>(
         }
     };
 
-    let (mut server, mut stream) = match ServerSession::start(
+    let (mut server, mut streams) = match ServerSession::start(
         &target.adb,
         &target.serial,
         &target.server_path,
@@ -604,19 +673,26 @@ fn run_mirror_session<FFrame, FEvent>(
         }
     };
 
-    if let Ok(cloned) = stream.try_clone() {
+    {
         let mut guard = control
-            .shutdown_socket
+            .shutdown_sockets
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *guard = Some(cloned);
+        if let Ok(cloned) = streams.video.try_clone() {
+            guard.push(cloned);
+        }
+        if let Ok(cloned) = streams.control.try_clone() {
+            guard.push(cloned);
+        }
     }
+
+    let control_writer = spawn_control_writer(streams.control, control_rx);
 
     let mut terminal_error = if control.cancel.load(Ordering::Relaxed) {
         None
     } else {
         run_stream_and_decoder(
-            &mut stream,
+            &mut streams.video,
             &mut server,
             &control.cancel,
             latest_frame,
@@ -625,12 +701,24 @@ fn run_mirror_session<FFrame, FEvent>(
         )
     };
 
+    // Drop control_tx before joining control_writer so the writer exits even if the UI hasn't stopped yet.
     {
-        let mut guard = control
-            .shutdown_socket
+        let mut tx_guard = control
+            .control_tx
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *guard = None;
+        *tx_guard = None;
+    }
+    if let Ok(handle) = control_writer {
+        let _ = handle.join();
+    }
+
+    {
+        let mut guard = control
+            .shutdown_sockets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.clear();
     }
 
     server.stop();
@@ -642,6 +730,23 @@ fn run_mirror_session<FFrame, FEvent>(
     on_event(SessionEvent::Ended {
         error: terminal_error,
     });
+}
+
+fn spawn_control_writer(
+    mut stream: TcpStream,
+    control_rx: mpsc::Receiver<ControlMessage>,
+) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("mirror-control-writer".to_owned())
+        .spawn(move || {
+            let mut buf = Vec::with_capacity(64);
+            for msg in control_rx {
+                msg.encode(&mut buf);
+                if stream.write_all(&buf).is_err() {
+                    break;
+                }
+            }
+        })
 }
 
 fn run_stream_and_decoder<FFrame, FEvent>(
@@ -676,10 +781,14 @@ where
     });
 
     let (pkt_tx, pkt_rx) = mpsc::sync_channel::<DecoderInput>(DECODER_QUEUE_CAPACITY);
-    let decoder_handle = match decoder::spawn_decoder_thread(pkt_rx, latest_frame, on_frame) {
-        Ok(handle) => handle,
-        Err(err) => return Some(format!("Failed to start video decoder: {err}")),
-    };
+    let backend_cb = Arc::clone(on_event);
+    let decoder_handle =
+        match decoder::spawn_decoder_thread(pkt_rx, latest_frame, on_frame, move |backend| {
+            backend_cb(SessionEvent::DecoderBackend(backend));
+        }) {
+            Ok(handle) => handle,
+            Err(err) => return Some(format!("Failed to start video decoder: {err}")),
+        };
 
     let mut merger = ConfigMerger::new();
     let mut read_error: Option<String> = None;
@@ -822,7 +931,7 @@ mod tests {
                     "scid=0123abcd",
                     "log_level=debug",
                     "audio=false",
-                    "control=false",
+                    "control=true",
                     "video_codec=h264",
                     "max_size=1280",
                     "max_fps=30",

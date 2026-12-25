@@ -6,29 +6,16 @@ No APK is installed on the phone. MirrorAnyDevice uses USB debugging (`adb`) to 
 
 ## Platform support
 
-- [x] **macOS (Apple Silicon / arm64)** — built, linted, and unit-tested locally (live USB mirroring test pending)
+- [x] **macOS (Apple Silicon / arm64)** — built, linted, unit-tested, and live USB mirroring verified locally
 - [ ] **macOS (Intel / x86_64)** — not yet tested or packaged
 - [ ] **Windows** — code is kept portable, not yet built, tested, or packaged (`.exe` + FFmpeg/ADB DLLs)
 - [ ] **Linux** — code is kept portable, not yet built, tested, or packaged (AppImage / tarball)
 
 ## Feature checklist
 
-### Phase 1 — Core mirroring (built)
-- [x] Locate `adb` automatically (`ADB_PATH` → bundled `platform-tools` → `ANDROID_HOME` → `PATH`)
-- [x] Bundle pinned Google Android Platform-Tools (`r37.0.4`) via `scripts/fetch-adb.sh` with SHA-1 verification
-- [x] Detect and classify device states: none, unauthorized, offline, ready, other, and multiple (with picker UI)
-- [x] Fetch and verify pinned `scrcpy-server-v5.0.1` SHA-256 (`764eb6f7...53bc536`) before `adb push`
-- [x] Open local TCP listener, set up `adb reverse`, launch `app_process` (video only: H.264, `max_size=1280`, `max_fps=30`), and capture server logs
-- [x] Parse `scrcpy v5.0.1` wire protocol (64-byte device name, 4-byte codec ID, 12-byte session headers with resize handling, 12-byte media headers, and H.264 config packet merging)
-- [x] Software-decode H.264 on a dedicated thread via `ffmpeg-next` and convert frames to RGBA
-- [x] Single-window `egui`/`eframe` (`wgpu`) UI showing only the latest frame with preserved aspect ratio, `Refresh`, `Start`/`Stop`, device status, and readable scrollable error banner
-- [x] Clean shutdown of socket, server process, and `adb reverse` tunnel on `Stop` or window exit
-- [x] Strict workspace lints (`clippy::all`, `clippy::perf`, `clippy::pedantic`, `#![deny(missing_docs)]` in `mirror-core`), unit tests, and doc-tests
-- [ ] Verify live USB mirroring, rotation, and repeated `Start`/`Stop` cycles on a real Android device
-
-### Upcoming roadmap
-- [ ] **Phase 2:** Hardware video decoding (`VideoToolbox`, `D3D11VA`, `VAAPI`) with software fallback
-- [ ] **Phase 3:** Touch, scroll, keyboard input injection, and rotation controls
+- [x] **Phase 1:** Core USB mirroring (`adb` discovery & bundled Platform-Tools, verified `scrcpy-server v5.0.1`, H.264 stream demuxing, `egui`/`eframe` UI, rotation, and clean shutdown)
+- [x] **Phase 2:** Hardware video decoding (`VideoToolbox`, `D3D11VA`, `VAAPI`) with software fallback (`VideoToolbox` + fallback verified on macOS; `D3D11VA`/`VAAPI` untested on target OSes)
+- [x] **Phase 3:** Touch, scroll, keyboard input injection, rotation, and device control icons (`Back`, `Home`, `Recents`, `Power`, `Vol+`, `Vol-`, `Rotate`)
 - [ ] **Phase 4:** Automatic reconnect and error recovery
 - [ ] **Phase 5:** Audio forwarding (Opus decoding, `cpal` playback)
 - [ ] **Phase 6:** Multiple simultaneous devices, OS packaging (`.dmg`, Windows installer/portable `.exe`, Linux bundle), code signing / notarization, and CI (including bundling FFmpeg shared libraries)
