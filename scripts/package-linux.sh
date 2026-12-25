@@ -11,6 +11,8 @@ APP_NAME="Mirror Any Device"
 ARTIFACT_SLUG="MirrorAnyDevice"
 APP_ID="com.developidea.mirroranydevice"
 VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' "${ROOT_DIR}/Cargo.toml")"
+ARTIFACT_SUFFIX="${ARTIFACT_SUFFIX:-}"
+VERSION_TAG="${VERSION}${ARTIFACT_SUFFIX:+-${ARTIFACT_SUFFIX}}"
 ARCH="$(uname -m)"
 
 SERVER_JAR="${ROOT_DIR}/assets/scrcpy-server-v5.0.1"
@@ -30,7 +32,7 @@ cargo build --release --locked -p mirror-app --manifest-path "${ROOT_DIR}/Cargo.
 
 BIN_SRC="${ROOT_DIR}/target/release/mirror-app"
 DIST_DIR="${ROOT_DIR}/dist"
-BUNDLE_NAME="${ARTIFACT_SLUG}-${VERSION}-linux-${ARCH}"
+BUNDLE_NAME="${ARTIFACT_SLUG}-${VERSION_TAG}-linux-${ARCH}"
 STAGE_DIR="${DIST_DIR}/${BUNDLE_NAME}"
 TARBALL_PATH="${DIST_DIR}/${BUNDLE_NAME}.tar.gz"
 

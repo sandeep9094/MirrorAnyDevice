@@ -11,6 +11,7 @@ if ($CargoToml -match 'version\s*=\s*"([^"]+)"') {
     throw "Could not determine version from Cargo.toml"
 }
 
+$VersionTag = if ($env:ARTIFACT_SUFFIX) { "$Version-$($env:ARTIFACT_SUFFIX)" } else { $Version }
 $Arch = if ([Environment]::Is64BitOperatingSystem) { "x86_64" } else { "x86" }
 $ServerJar = Join-Path $RootDir "assets\scrcpy-server-v5.0.1"
 $PlatformToolsDir = Join-Path $RootDir "assets\platform-tools"
@@ -31,7 +32,7 @@ if ($LASTEXITCODE -ne 0) {
 
 $BinSrc = Join-Path $RootDir "target\release\mirror-app.exe"
 $DistDir = Join-Path $RootDir "dist"
-$BundleName = "$ArtifactSlug-$Version-windows-$Arch"
+$BundleName = "$ArtifactSlug-$VersionTag-windows-$Arch"
 $StageDir = Join-Path $DistDir $BundleName
 $ZipPath = Join-Path $DistDir "$BundleName.zip"
 
