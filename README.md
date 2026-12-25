@@ -17,12 +17,12 @@ No APK is installed on the phone. MirrorAnyDevice uses USB debugging (`adb`) to 
 - [x] **Phase 2:** Hardware video decoding (`VideoToolbox`, `D3D11VA`, `VAAPI`) with software fallback (`VideoToolbox` + fallback verified on macOS; `D3D11VA`/`VAAPI` untested on target OSes)
 - [x] **Phase 3:** Touch, scroll, keyboard input injection, rotation, and device control icons (`Back`, `Home`, `Recents`, `Power`, `Vol+`, `Vol-`, `Rotate`)
 - [x] **Phase 4:** Automatic reconnect and error recovery (exponential backoff, live countdown, auto status refresh, and user-friendly errors)
-- [ ] **Phase 5:** Audio forwarding (Opus decoding, `cpal` playback)
+- [x] **Phase 5:** Audio forwarding (Opus decoding, `cpal` playback, pre-connect desktop `Audio` toggle)
 - [ ] **Phase 6:** Multiple simultaneous devices, OS packaging (`.dmg`, Windows installer/portable `.exe`, Linux bundle), code signing / notarization, and CI (including bundling FFmpeg shared libraries)
 
 ## Workspace layout
 
-- `crates/core`: `adb`, `server` session orchestration, `protocol` demuxer, and `decoder` (no UI dependencies).
+- `crates/core`: `adb`, `audio`, `server` session orchestration, `protocol` demuxer/control encoder, and `decoder` (no UI dependencies).
 - `crates/app`: `eframe`/`egui` desktop window and texture renderer.
 - `scripts/fetch-server.sh`: downloads `scrcpy-server-v5.0.1` from the official GitHub release and verifies its SHA-256 checksum.
 - `scripts/fetch-adb.sh`: downloads pinned Google Android Platform-Tools (`r37.0.4`) for the current OS, verifies its SHA-1 checksum, and extracts `adb` (plus required DLLs on Windows) into `assets/platform-tools/`.
@@ -40,8 +40,10 @@ brew install ffmpeg pkg-config
 ### Linux (Debian / Ubuntu)
 
 ```bash
-sudo apt install ffmpeg libavcodec-dev libavformat-dev libavutil-dev libswscale-dev pkg-config libclang-dev
+sudo apt install ffmpeg libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev libasound2-dev pkg-config libclang-dev
 ```
+
+*(If ALSA headers are unavailable on Linux, build video-only with `cargo build --no-default-features`.)*
 
 On Wayland/X11, also ensure standard `eframe`/`wgpu` development libraries and GPU drivers (Vulkan or OpenGL ES) are available.
 
@@ -79,7 +81,7 @@ cargo test --workspace --all-targets
 cargo test --doc --workspace
 ```
 
-Note: `ffmpeg-next` currently links dynamically against system FFmpeg `9.1.x` (features: `codec`, `format`, `software-scaling`). If you upgrade or downgrade FFmpeg locally, ensure the installed `libavcodec` / `libavformat` / `libavutil` / `libswscale` versions are compatible with `ffmpeg-next = "9.1.0"`.
+Note: `ffmpeg-next` currently links dynamically against system FFmpeg `9.1.x` (features: `codec`, `format`, `software-resampling`, `software-scaling`). If you upgrade or downgrade FFmpeg locally, ensure the installed `libavcodec` / `libavformat` / `libavutil` / `libswresample` / `libswscale` versions are compatible with `ffmpeg-next = "9.1.0"`.
 
 ## License
 
