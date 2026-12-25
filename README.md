@@ -6,7 +6,7 @@ No APK is installed on the phone. MirrorAnyDevice uses USB debugging (`adb`) to 
 
 ## Platform support
 
-- [x] **macOS (Apple Silicon / arm64)** — built, linted, and unit-tested locally (live USB mirroring test pending)
+- [x] **macOS (Apple Silicon / arm64)** — built, linted, unit-tested, and live USB mirroring verified locally
 - [ ] **macOS (Intel / x86_64)** — not yet tested or packaged
 - [ ] **Windows** — code is kept portable, not yet built, tested, or packaged (`.exe` + FFmpeg/ADB DLLs)
 - [ ] **Linux** — code is kept portable, not yet built, tested, or packaged (AppImage / tarball)
@@ -24,7 +24,7 @@ No APK is installed on the phone. MirrorAnyDevice uses USB debugging (`adb`) to 
 - [x] Single-window `egui`/`eframe` (`wgpu`) UI showing only the latest frame with preserved aspect ratio, `Refresh`, `Start`/`Stop`, device status, and readable scrollable error banner
 - [x] Clean shutdown of socket, server process, and `adb reverse` tunnel on `Stop` or window exit
 - [x] Strict workspace lints (`clippy::all`, `clippy::perf`, `clippy::pedantic`, `#![deny(missing_docs)]` in `mirror-core`), unit tests, and doc-tests
-- [ ] Verify live USB mirroring, rotation, and repeated `Start`/`Stop` cycles on a real Android device
+- [x] Verify live USB mirroring, rotation, and repeated `Start`/`Stop` cycles on a real Android device
 
 ### Upcoming roadmap
 - [ ] **Phase 2:** Hardware video decoding (`VideoToolbox`, `D3D11VA`, `VAAPI`) with software fallback

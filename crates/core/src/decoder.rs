@@ -157,6 +157,7 @@ impl H264Decoder {
     pub fn flush(&mut self) {
         self.decoder.flush();
         self.scaler = None;
+        self.rgba = AvVideoFrame::empty();
     }
 
     /// Decode one H.264 Annex-B media packet and emit any ready RGBA frames.
@@ -220,6 +221,9 @@ impl H264Decoder {
                         height,
                         ScaleFlags::BILINEAR,
                     )?;
+                    // Reset the cached output frame so FFmpeg allocates a buffer
+                    // matching the new dimensions/format instead of returning OutputChanged.
+                    self.rgba = AvVideoFrame::empty();
                     &mut self.scaler.insert((spec, ctx)).1
                 }
             };
@@ -340,11 +344,7 @@ mod tests {
     mod h264_decoder {
         use super::*;
 
-        #[test]
-        fn decodes_synthetic_red_h264_frame_to_rgba() {
-            let mut decoder = H264Decoder::new().unwrap();
-
-            // Generate one 64x48 H.264 Annex-B frame via ffmpeg CLI if present.
+        fn encode_synthetic_h264(color: &str, size: &str) -> Option<Vec<u8>> {
             let output = Command::new("ffmpeg")
                 .args([
                     "-hide_banner",
@@ -353,7 +353,7 @@ mod tests {
                     "-f",
                     "lavfi",
                     "-i",
-                    "color=c=red:s=64x48:d=0.1:r=30",
+                    &format!("color=c={color}:s={size}:d=0.1:r=30"),
                     "-frames:v",
                     "1",
                     "-c:v",
@@ -368,21 +368,27 @@ mod tests {
                 ])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
-                .output();
+                .output()
+                .ok()?;
+            if !output.status.success() || output.stdout.is_empty() {
+                return None;
+            }
+            Some(output.stdout)
+        }
 
-            let Ok(out) = output else {
+        #[test]
+        fn decodes_synthetic_red_h264_frame_to_rgba() {
+            let Some(data) = encode_synthetic_h264("red", "64x48") else {
                 return;
             };
-            if !out.status.success() || out.stdout.is_empty() {
-                return;
-            }
+            let mut decoder = H264Decoder::new().unwrap();
 
             let mut frames = decoder
                 .decode_packet(&MediaPacket {
                     pts_us: Some(33_333),
                     is_config: false,
                     is_key_frame: true,
-                    data: out.stdout,
+                    data,
                 })
                 .unwrap();
             frames.extend(decoder.finish().unwrap());
@@ -396,6 +402,74 @@ mod tests {
                 first.rgba[0] > 200 && first.rgba[1] < 50 && first.rgba[2] < 50,
                 "expected red pixel, got rgba={:?}",
                 &first.rgba[..4]
+            );
+        }
+
+        #[test]
+        fn handles_rotation_dimension_change_without_output_changed_error() {
+            let Some(landscape) = encode_synthetic_h264("red", "64x48") else {
+                return;
+            };
+            let Some(portrait) = encode_synthetic_h264("blue", "48x64") else {
+                return;
+            };
+
+            // Path 1: rotation with explicit flush() (mirrors SessionChanged handling).
+            let mut decoder = H264Decoder::new().unwrap();
+            let mut first_frames = decoder
+                .decode_packet(&MediaPacket {
+                    pts_us: Some(0),
+                    is_config: false,
+                    is_key_frame: true,
+                    data: landscape.clone(),
+                })
+                .unwrap();
+            first_frames.extend(decoder.finish().unwrap());
+            assert_eq!((first_frames[0].width, first_frames[0].height), (64, 48));
+
+            decoder.flush();
+            let mut second_frames = decoder
+                .decode_packet(&MediaPacket {
+                    pts_us: Some(33_333),
+                    is_config: false,
+                    is_key_frame: true,
+                    data: portrait.clone(),
+                })
+                .unwrap();
+            second_frames.extend(decoder.finish().unwrap());
+            let rotated = second_frames
+                .pop()
+                .expect("expected decoded portrait frame after flush");
+            assert_eq!(
+                (rotated.width, rotated.height, rotated.rgba.len()),
+                (48, 64, 48 * 64 * 4)
+            );
+
+            // Path 2: direct dimension change without flush() (tests scaler rebuild resets rgba).
+            let mut decoder2 = H264Decoder::new().unwrap();
+            let first = decoder2
+                .decode_packet(&MediaPacket {
+                    pts_us: Some(0),
+                    is_config: false,
+                    is_key_frame: true,
+                    data: landscape,
+                })
+                .unwrap();
+            let second = decoder2
+                .decode_packet(&MediaPacket {
+                    pts_us: Some(33_333),
+                    is_config: false,
+                    is_key_frame: true,
+                    data: portrait,
+                })
+                .unwrap();
+            let mut all = first;
+            all.extend(second);
+            all.extend(decoder2.finish().unwrap());
+            let last = all.pop().expect("expected decoded portrait frame");
+            assert_eq!(
+                (last.width, last.height, last.rgba.len()),
+                (48, 64, 48 * 64 * 4)
             );
         }
     }
