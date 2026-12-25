@@ -17,7 +17,7 @@ fn load_app_icon() -> Option<egui::IconData> {
 
 fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("MirrorAnyDevice")
+        .with_title("Mirror Any Device")
         .with_inner_size([520.0, 880.0])
         .with_min_inner_size([360.0, 480.0]);
     if let Some(icon) = load_app_icon() {
@@ -30,7 +30,7 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "MirrorAnyDevice",
+        "Mirror Any Device",
         options,
         Box::new(|cc| Ok(Box::new(MirrorApp::new(cc)))),
     )

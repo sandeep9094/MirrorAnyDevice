@@ -113,18 +113,27 @@ impl ServerError {
 }
 
 /// Locate the local `scrcpy-server-v5.0.1` binary.
-/// Checks `SCRCPY_SERVER_PATH`, beside the current executable, then `./assets/`.
+/// Checks `SCRCPY_SERVER_PATH`, beside the current executable, `.app/Contents/Resources`,
+/// then `./assets/`.
 #[must_use]
 pub fn default_server_path() -> PathBuf {
-    if let Some(env_path) = std::env::var_os("SCRCPY_SERVER_PATH")
-        && !env_path.is_empty()
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    resolve_server_path_from(
+        std::env::var_os("SCRCPY_SERVER_PATH").as_deref(),
+        exe_dir.as_deref(),
+    )
+}
+
+fn resolve_server_path_from(env_path: Option<&std::ffi::OsStr>, exe_dir: Option<&Path>) -> PathBuf {
+    if let Some(raw) = env_path
+        && !raw.is_empty()
     {
-        return PathBuf::from(env_path);
+        return PathBuf::from(raw);
     }
 
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
+    if let Some(dir) = exe_dir {
         let adjacent_assets = dir.join("assets").join(SCRCPY_SERVER_FILENAME);
         if adjacent_assets.is_file() {
             return adjacent_assets;
@@ -132,6 +141,12 @@ pub fn default_server_path() -> PathBuf {
         let adjacent = dir.join(SCRCPY_SERVER_FILENAME);
         if adjacent.is_file() {
             return adjacent;
+        }
+        if let Some(contents_dir) = dir.parent() {
+            let bundle_res = contents_dir.join("Resources").join(SCRCPY_SERVER_FILENAME);
+            if bundle_res.is_file() {
+                return bundle_res;
+            }
         }
     }
 
@@ -1244,6 +1259,30 @@ mod tests {
         #[test]
         fn format_socket_name_masks_high_bit_and_zero_pads() {
             assert_eq!(format_socket_name(0x8fff_000a), "scrcpy_0fff000a");
+        }
+    }
+
+    mod server_path {
+        use super::*;
+
+        #[test]
+        fn locates_server_jar_in_macos_app_bundle_resources() {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!("mirror_server_bundle_{nanos}"));
+            let macos_dir = root.join("MirrorAnyDevice.app/Contents/MacOS");
+            let res_jar = root
+                .join("MirrorAnyDevice.app/Contents/Resources")
+                .join(SCRCPY_SERVER_FILENAME);
+            fs::create_dir_all(&macos_dir).unwrap();
+            fs::create_dir_all(res_jar.parent().unwrap()).unwrap();
+            fs::write(&res_jar, b"jar").unwrap();
+
+            let resolved = resolve_server_path_from(None, Some(&macos_dir));
+            let _ = fs::remove_dir_all(&root);
+            assert_eq!(resolved, res_jar);
         }
     }
 

@@ -1,5 +1,4 @@
 <svg width="520" height="520" viewBox="0 0 520 520" fill="none" xmlns="http://www.w3.org/2000/svg">
-<rect width="520" height="520" fill="#1E1E1E"/>
 <g id="MirrorAnyDevice App Icon">
 <path id="Vector" d="M404 4H116C54.1441 4 4 54.1441 4 116V404C4 465.856 54.1441 516 116 516H404C465.856 516 516 465.856 516 404V116C516 54.1441 465.856 4 404 4Z" fill="#F4F5F7" stroke-width="8" stroke="#DDE1E8"/>
 <path id="Vector_2" d="M324 136C345.217 136 365.566 144.429 380.569 159.431C395.571 174.434 404 194.783 404 216" stroke-width="24" stroke-linecap="round" stroke="#16181D"/>
