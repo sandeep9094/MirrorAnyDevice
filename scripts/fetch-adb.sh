@@ -61,7 +61,32 @@ if [[ "${actual_sha1}" != "${EXPECTED_SHA1}" ]]; then
 fi
 
 mkdir -p "${OUT_DIR}"
-unzip -o -j "${ZIP_PATH}" "${FILES[@]}" -d "${OUT_DIR}"
+if command -v unzip >/dev/null 2>&1; then
+  unzip -o -j "${ZIP_PATH}" "${FILES[@]}" -d "${OUT_DIR}"
+elif command -v powershell.exe >/dev/null 2>&1; then
+  EXTRACT_DIR="${TMP_DIR}/extract"
+  mkdir -p "${EXTRACT_DIR}"
+  WIN_ZIP="$(cygpath -w "${ZIP_PATH}")" \
+  WIN_EXTRACT="$(cygpath -w "${EXTRACT_DIR}")" \
+    powershell.exe -NoProfile -NonInteractive -Command \
+      'Expand-Archive -LiteralPath $env:WIN_ZIP -DestinationPath $env:WIN_EXTRACT -Force'
+  for f in "${FILES[@]}"; do
+    cp -f "${EXTRACT_DIR}/${f}" "${OUT_DIR}/"
+  done
+elif command -v python3 >/dev/null 2>&1; then
+  python3 - "${ZIP_PATH}" "${OUT_DIR}" "${FILES[@]}" <<'PY'
+import os, shutil, sys, zipfile
+zip_path, out_dir, *files = sys.argv[1:]
+with zipfile.ZipFile(zip_path) as zf:
+    for member in files:
+        dest = os.path.join(out_dir, os.path.basename(member))
+        with zf.open(member) as src, open(dest, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+PY
+else
+  echo "Error: no zip extractor found (need unzip, powershell.exe, or python3)" >&2
+  exit 1
+fi
 
 if [[ "${IS_WINDOWS}" -eq 0 ]]; then
   chmod +x "${OUT_DIR}/adb"

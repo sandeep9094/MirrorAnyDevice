@@ -170,12 +170,27 @@ fn adb_binary_name() -> &'static str {
 }
 
 fn bundled_adb_candidates(binary_name: &str) -> Vec<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    bundled_adb_candidates_from(exe_dir.as_deref(), binary_name)
+}
+
+fn bundled_adb_candidates_from(exe_dir: Option<&Path>, binary_name: &str) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
+    if let Some(dir) = exe_dir {
         candidates.push(dir.join(binary_name));
         candidates.push(dir.join("platform-tools").join(binary_name));
+        // macOS .app bundle layout: Contents/MacOS/mirror-app -> Contents/Resources/...
+        if let Some(contents_dir) = dir.parent() {
+            candidates.push(
+                contents_dir
+                    .join("Resources")
+                    .join("platform-tools")
+                    .join(binary_name),
+            );
+            candidates.push(contents_dir.join("Resources").join(binary_name));
+        }
     }
     candidates.push(Path::new("assets").join("platform-tools").join(binary_name));
     candidates
@@ -719,6 +734,22 @@ mod tests {
                 matches!(err, AdbError::NotFound),
                 "expected NotFound, got {err:?}"
             );
+        }
+
+        #[test]
+        fn finds_adb_inside_macos_app_bundle_resources() {
+            let fx = LocateFixture::new("app_bundle");
+            let macos_dir = fx.root.join("MirrorAnyDevice.app/Contents/MacOS");
+            let res_adb = fx
+                .root
+                .join("MirrorAnyDevice.app/Contents/Resources/platform-tools/adb");
+            fs::create_dir_all(&macos_dir).unwrap();
+            fs::create_dir_all(res_adb.parent().unwrap()).unwrap();
+            fs::write(&res_adb, b"").unwrap();
+
+            let candidates = bundled_adb_candidates_from(Some(&macos_dir), "adb");
+            let found = locate_adb_from(None, &candidates, None, None, "adb").unwrap();
+            assert_eq!(found, res_adb);
         }
     }
 

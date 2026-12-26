@@ -6,10 +6,10 @@ No APK is installed on the phone. MirrorAnyDevice uses USB debugging (`adb`) to 
 
 ## Platform support
 
-- [x] **macOS (Apple Silicon / arm64)** — built, linted, unit-tested, and live USB mirroring verified locally
+- [x] **macOS (Apple Silicon / arm64)** — built, linted, unit-tested, live USB mirroring verified, and packaged (`.app` + `.dmg`)
 - [ ] **macOS (Intel / x86_64)** — not yet tested or packaged
-- [ ] **Windows** — code is kept portable, not yet built, tested, or packaged (`.exe` + FFmpeg/ADB DLLs)
-- [ ] **Linux** — code is kept portable, not yet built, tested, or packaged (AppImage / tarball)
+- [ ] **Windows** — portable `.exe` packaging script, `icon.ico`/PE metadata, and CI workflow added (awaiting Windows runner test)
+- [ ] **Linux** — portable `.tar.gz` packaging script and CI workflow added (awaiting Linux runner test)
 
 ## Feature checklist
 
@@ -18,7 +18,7 @@ No APK is installed on the phone. MirrorAnyDevice uses USB debugging (`adb`) to 
 - [x] **Phase 3:** Touch, scroll, keyboard input injection, rotation, and device control icons (`Back`, `Home`, `Recents`, `Power`, `Vol+`, `Vol-`, `Rotate`)
 - [x] **Phase 4:** Automatic reconnect and error recovery (exponential backoff, live countdown, auto status refresh, and user-friendly errors)
 - [x] **Phase 5:** Audio forwarding (Opus decoding, `cpal` playback, pre-connect desktop `Audio` toggle)
-- [ ] **Phase 6:** Multiple simultaneous devices, OS packaging (`.dmg`, Windows installer/portable `.exe`, Linux bundle), code signing / notarization, and CI (including bundling FFmpeg shared libraries)
+- [ ] **Phase 6:** OS packaging (macOS `.app`/`.dmg` verified; Windows `.zip` & Linux `.tar.gz` scripts + CI workflow added), code signing / notarization hooks, and multi-device mirroring (deferred)
 
 ## Workspace layout
 
@@ -26,6 +26,8 @@ No APK is installed on the phone. MirrorAnyDevice uses USB debugging (`adb`) to 
 - `crates/app`: `eframe`/`egui` desktop window and texture renderer.
 - `scripts/fetch-server.sh`: downloads `scrcpy-server-v5.0.1` from the official GitHub release and verifies its SHA-256 checksum.
 - `scripts/fetch-adb.sh`: downloads pinned Google Android Platform-Tools (`r37.0.4`) for the current OS, verifies its SHA-1 checksum, and extracts `adb` (plus required DLLs on Windows) into `assets/platform-tools/`.
+- `scripts/package-macos.sh` / `scripts/package-linux.sh` / `scripts/package-windows.ps1`: self-contained desktop bundle scripts (`Mirror Any Device.app`/`.dmg`, Linux `.tar.gz`, Windows `.zip`).
+- `.github/workflows/ci.yml`: macOS, Linux, and Windows check/test/package CI and tag-based release publishing.
 
 ## Prerequisites
 
