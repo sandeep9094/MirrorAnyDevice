@@ -33,11 +33,14 @@ jobs:
           cargo test --workspace --all-targets --locked
           cargo test --doc --workspace --locked
       - name: Package macOS DMG
+        if: github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')
         run: ./scripts/package-macos.sh
       - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')
         with:
           name: macos-dmg
           path: dist/*.dmg
+          retention-days: ${{ github.ref == 'refs/heads/staging' && 7 || 90 }}
 
   linux:
     name: Linux (x86_64)
@@ -67,11 +70,14 @@ jobs:
           cargo test --doc --workspace --locked
           cargo check --workspace --no-default-features --locked
       - name: Package Linux tarball
+        if: github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')
         run: ./scripts/package-linux.sh
       - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')
         with:
           name: linux-tarball
           path: dist/*.tar.gz
+          retention-days: ${{ github.ref == 'refs/heads/staging' && 7 || 90 }}
 
   windows:
     name: Windows (x86_64)
@@ -111,12 +117,15 @@ jobs:
           cargo test --workspace --all-targets --locked
           cargo test --doc --workspace --locked
       - name: Package Windows ZIP
+        if: github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: ./scripts/package-windows.ps1
       - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')
         with:
           name: windows-zip
           path: dist/*.zip
+          retention-days: ${{ github.ref == 'refs/heads/staging' && 7 || 90 }}
 
   release:
     name: Publish Release
