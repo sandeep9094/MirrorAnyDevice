@@ -89,8 +89,12 @@ jobs:
       - name: Setup FFmpeg shared dev (LGPL)
         shell: pwsh
         run: |
-          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip"
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2025-08-31-13-00/ffmpeg-n7.1.1-57-g1b48158a23-win64-lgpl-shared-7.1.zip"
           Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip
+          $hash = (Get-FileHash -Algorithm SHA256 ffmpeg.zip).Hash.ToLowerInvariant()
+          if ($hash -ne "e1b36a261be92f632e8e4d35077a6154520c686dd0bb451508bfefdcd4804f55") {
+            throw "FFmpeg archive checksum mismatch: $hash"
+          }
           Expand-Archive -Path ffmpeg.zip -DestinationPath C:\ffmpeg-extract -Force
           $root = (Get-ChildItem C:\ffmpeg-extract -Directory | Select-Object -First 1).FullName
           echo "FFMPEG_DIR=$root" >> $env:GITHUB_ENV
